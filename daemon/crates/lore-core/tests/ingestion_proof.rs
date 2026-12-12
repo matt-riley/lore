@@ -173,6 +173,12 @@ fn capture_is_atomic_and_append_continues_the_generation() {
     let first_offset = report.offset;
     assert!(first_offset > 0);
 
+    let claim = store
+        .claim_extraction_intent("test", "rules-v1", 1_000, 2_100)
+        .unwrap()
+        .unwrap();
+    // The extractor is still working when the next messages arrive.
+
     // Append: same generation, offset advances, no duplicate evidence.
     std::fs::write(&path, PI).expect("append");
     let row = store
@@ -191,6 +197,13 @@ fn capture_is_atomic_and_append_continues_the_generation() {
         .expect("count");
     assert_eq!(count, 5);
 
+    assert!(!store.complete_extraction(&claim, 0, 3_050).unwrap());
+    let claim = store
+        .claim_extraction_intent("test", "rules-v1", 1_000, 3_100)
+        .unwrap()
+        .expect("appended evidence needs extraction");
+    assert!(store.complete_extraction(&claim, 0, 3_200).unwrap());
+
     // Re-capturing an unchanged source is a no-op.
     let row = store
         .source_by_id(&row.source_id)
@@ -199,6 +212,7 @@ fn capture_is_atomic_and_append_continues_the_generation() {
     let report = capture(&store, &config, &row, 4_000);
     assert_eq!(report.records, 0);
     assert_eq!(report.offset, row.offset);
+    assert_eq!(store.extraction_pending().unwrap(), 0);
 }
 
 #[test]

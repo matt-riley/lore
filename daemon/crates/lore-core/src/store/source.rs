@@ -514,15 +514,17 @@ impl Store {
             }
         }
 
-        // Capture completion is not extraction completion: the intent stays
-        // pending until the extractor applies this generation.
-        let pending = "pending";
+        // A sweep revisits unchanged sources. Requeueing them would erase retry
+        // backoff and let the first batch monopolize every extraction sweep.
+        let evidence_changed = inserted > 0 || updated > 0 || !commit.corrections.is_empty();
         transaction.execute(
             "INSERT INTO extraction_intents (source_id, generation, state, through_offset, attempts, \
-             next_attempt_ms, terminal_reason, updated_ms) VALUES (?1, ?2, ?3, ?4, 0, NULL, NULL, ?5) \
-             ON CONFLICT (source_id, generation) DO UPDATE SET state = ?3, through_offset = excluded.through_offset, \
-             attempts = 0, next_attempt_ms = NULL, terminal_reason = NULL, updated_ms = ?5",
-            params![commit.source_id, commit.generation, pending, commit.offset, commit.now_ms],
+             next_attempt_ms, terminal_reason, updated_ms) VALUES (?1, ?2, 'pending', ?3, 0, NULL, NULL, ?4) \
+             ON CONFLICT (source_id, generation) DO UPDATE SET state = 'pending', through_offset = excluded.through_offset, \
+             attempts = 0, next_attempt_ms = NULL, terminal_reason = NULL, updated_ms = ?4, \
+             lease_token = NULL, lease_owner = NULL, lease_expires_ms = NULL \
+             WHERE extraction_intents.through_offset <> excluded.through_offset OR ?5",
+            params![commit.source_id, commit.generation, commit.offset, commit.now_ms, evidence_changed],
         )?;
 
         transaction.commit()?;

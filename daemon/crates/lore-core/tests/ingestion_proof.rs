@@ -173,6 +173,12 @@ fn capture_is_atomic_and_append_continues_the_generation() {
     let first_offset = report.offset;
     assert!(first_offset > 0);
 
+    let claim = store
+        .claim_extraction_intent("test", "rules-v1", 1_000, 2_100)
+        .unwrap()
+        .unwrap();
+    // The extractor is still working when the next messages arrive.
+
     // Append: same generation, offset advances, no duplicate evidence.
     std::fs::write(&path, PI).expect("append");
     let row = store
@@ -191,6 +197,13 @@ fn capture_is_atomic_and_append_continues_the_generation() {
         .expect("count");
     assert_eq!(count, 5);
 
+    assert!(!store.complete_extraction(&claim, 0, 3_050).unwrap());
+    let claim = store
+        .claim_extraction_intent("test", "rules-v1", 1_000, 3_100)
+        .unwrap()
+        .expect("appended evidence needs extraction");
+    assert!(store.complete_extraction(&claim, 0, 3_200).unwrap());
+
     // Re-capturing an unchanged source is a no-op.
     let row = store
         .source_by_id(&row.source_id)
@@ -199,6 +212,12 @@ fn capture_is_atomic_and_append_continues_the_generation() {
     let report = capture(&store, &config, &row, 4_000);
     assert_eq!(report.records, 0);
     assert_eq!(report.offset, row.offset);
+    assert_eq!(store.extraction_pending().unwrap(), 0);
+
+    std::fs::write(&path, format!("{PI}\n")).unwrap();
+    let ignored = capture(&store, &config, &row, 5_000);
+    assert!(ignored.offset > row.offset);
+    assert_eq!(store.extraction_pending().unwrap(), 0);
 }
 
 #[test]
@@ -343,6 +362,55 @@ fn missing_and_symlinked_sources_never_delete_evidence() {
 }
 
 #[test]
+fn only_effective_corrections_invalidate_extraction_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "pi", None);
+    let store = Store::open(&config).unwrap();
+    let path = write(dir.path(), "session.jsonl", PI);
+    let row = register(&store, &config, &path, None);
+    capture(&store, &config, &row, 2_000);
+    let row = store.source_by_id(&row.source_id).unwrap().unwrap();
+    let record = store
+        .source_records(&row.source_id, &row.generation, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut correction = lore_core::store::CaptureCommit {
+        source_id: row.source_id,
+        expected_generation: row.generation.clone(),
+        expected_offset: row.offset,
+        generation: row.generation,
+        generation_seq: row.generation_seq,
+        observed_size: row.observed_size,
+        offset: row.offset,
+        prefix_hash: row.prefix_hash,
+        boundary_hash: row.boundary_hash,
+        parser_version: row.parser_version,
+        state: row.state,
+        skipped_records: 0,
+        pending_bytes: 0,
+        last_error: None,
+        records: vec![],
+        corrections: [(record.evidence_key, "abandoned".into())].into(),
+        parser_state: "{}".into(),
+        retire: None,
+        now_ms: 2_200,
+    };
+    for (time, valid) in [(2_200, false), (2_300, true)] {
+        let claim = store
+            .claim_extraction_intent("test", "rules-v1", 1_000, time - 1)
+            .unwrap()
+            .unwrap();
+        correction.now_ms = time;
+        store.commit_capture(&correction).unwrap().unwrap();
+        assert_eq!(
+            store.complete_extraction(&claim, 0, time + 1).unwrap(),
+            valid
+        );
+    }
+}
+
+#[test]
 fn capture_conflicts_do_not_advance_offsets() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = config(dir.path(), "pi", None);
@@ -393,6 +461,22 @@ fn copilot_sources_are_read_only() {
     );
     let after = std::fs::metadata(&path).expect("meta").len();
     assert_eq!(before, after, "host database bytes are untouched");
+
+    // A rescan advances the Copilot cursor but must not bypass retry backoff.
+    let claim = store
+        .claim_extraction_intent("test", "rules-v1", 1_000, 2_100)
+        .unwrap()
+        .unwrap();
+    assert!(store.fail_extraction(&claim, "temporary", 2_200).unwrap());
+    let row = store.source_by_id(&row.source_id).unwrap().unwrap();
+    let rescan = capture(&store, &config, &row, 2_201);
+    assert!(rescan.offset > row.offset);
+    assert!(
+        store
+            .claim_extraction_intent("test", "rules-v1", 1_000, 2_202)
+            .unwrap()
+            .is_none()
+    );
 
     // Updates are picked up as new evidence revisions.
     {

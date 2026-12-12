@@ -499,13 +499,14 @@ impl Store {
             ],
         )?;
 
+        let mut corrected = 0;
         if !commit.corrections.is_empty() {
             let mut correct = transaction.prepare(
                 "UPDATE source_records SET completeness = ?4 WHERE source_id = ?1 AND generation = ?2 \
                  AND evidence_key = ?3 AND completeness <> ?4",
             )?;
             for (key, completeness) in &commit.corrections {
-                correct.execute(params![
+                corrected += correct.execute(params![
                     commit.source_id,
                     commit.generation,
                     key,
@@ -514,15 +515,17 @@ impl Store {
             }
         }
 
-        // Capture completion is not extraction completion: the intent stays
-        // pending until the extractor applies this generation.
-        let pending = "pending";
+        // A sweep revisits unchanged sources. Requeueing them would erase retry
+        // backoff and let the first batch monopolize every extraction sweep.
+        let evidence_changed = inserted > 0 || updated > 0 || corrected > 0;
         transaction.execute(
             "INSERT INTO extraction_intents (source_id, generation, state, through_offset, attempts, \
-             next_attempt_ms, terminal_reason, updated_ms) VALUES (?1, ?2, ?3, ?4, 0, NULL, NULL, ?5) \
-             ON CONFLICT (source_id, generation) DO UPDATE SET state = ?3, through_offset = excluded.through_offset, \
-             attempts = 0, next_attempt_ms = NULL, terminal_reason = NULL, updated_ms = ?5",
-            params![commit.source_id, commit.generation, pending, commit.offset, commit.now_ms],
+             next_attempt_ms, terminal_reason, updated_ms) VALUES (?1, ?2, 'pending', ?3, 0, NULL, NULL, ?4) \
+             ON CONFLICT (source_id, generation) DO UPDATE SET state = 'pending', through_offset = excluded.through_offset, \
+             attempts = 0, next_attempt_ms = NULL, terminal_reason = NULL, updated_ms = ?4, \
+             lease_token = NULL, lease_owner = NULL, lease_expires_ms = NULL \
+             WHERE ?5",
+            params![commit.source_id, commit.generation, commit.offset, commit.now_ms, evidence_changed],
         )?;
 
         transaction.commit()?;

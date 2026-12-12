@@ -250,7 +250,7 @@ impl Store {
             .optional()?;
         if existing.is_some() {
             connection.execute(
-                "UPDATE sources SET repository = COALESCE(?2, repository), \
+                "UPDATE sources SET repository = CASE WHEN repository_verified AND NOT ?3 THEN repository ELSE COALESCE(?2, repository) END, \
                  repository_verified = CASE WHEN ?3 <> 0 THEN ?3 ELSE repository_verified END, \
                  updated_ms = ?4 WHERE source_id = ?1",
                 params![
@@ -391,6 +391,24 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Recheck current approval even for queued work from a previous daemon run.
+    pub fn approved_repository(&self, row: &SourceRow, cwd: Option<&str>) -> Option<&str> {
+        let root = self
+            .source_roots
+            .iter()
+            .find(|r| r.root_id == row.root_id && r.client == row.client)?;
+        if let Some(repository) = root.repository.as_deref() {
+            return Some(repository);
+        }
+        let cwd = cwd?;
+        let repository = root.pi_workspaces.get(cwd)?;
+        // Pi's folder encoding is lossy: require the exact session cwd as well.
+        let folder = format!("--{}--", cwd.trim_start_matches('/').replace('/', "-"));
+        let expected = std::fs::canonicalize(&root.path).ok()?.join(folder);
+        (std::path::Path::new(&row.canonical_path).parent() == Some(expected.as_path()))
+            .then_some(repository.as_str())
+    }
+
     /// Commit one bounded capture quantum under a checkpoint compare-and-swap.
     ///
     /// Returns `None` when the checkpoint moved underneath the capture (the
@@ -398,18 +416,16 @@ impl Store {
     pub fn commit_capture(&self, commit: &CaptureCommit) -> CoreResult<Option<CaptureOutcome>> {
         let mut connection = self.writer.lock().expect("writer lock");
         let transaction = connection.transaction()?;
-        let current: Option<(String, i64)> = transaction
+        let current = transaction
             .query_row(
-                "SELECT generation, offset FROM sources WHERE source_id = ?1",
+                &format!("SELECT {SOURCE_COLUMNS} FROM sources WHERE source_id = ?1"),
                 params![commit.source_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                source_from_row,
             )
             .optional()?;
-        match current {
-            Some((generation, offset))
-                if generation == commit.expected_generation && offset == commit.expected_offset => {
-            }
-            _ => return Ok(None),
+        let Some(row) = current else { return Ok(None) };
+        if row.generation != commit.expected_generation || row.offset != commit.expected_offset {
+            return Ok(None);
         }
 
         if let Some((retired, disposition)) = &commit.retire {
@@ -515,6 +531,33 @@ impl Store {
             }
         }
 
+        // Scope and evidence change atomically. An approved workspace can unlock
+        // an already captured session without waiting for another message.
+        let cwd: Option<String> = if row.client == "pi"
+            && self
+                .source_roots
+                .iter()
+                .any(|r| r.root_id == row.root_id && !r.pi_workspaces.is_empty())
+        {
+            transaction.query_row(
+                "SELECT CASE WHEN count(*) = 1 THEN min(text) END FROM source_records WHERE source_id = ?1 AND generation = ?2 AND turn_index IS NULL AND kind = 'session'",
+                params![commit.source_id, commit.generation], |r| r.get(0))?
+        } else {
+            None
+        };
+        let approved = self.approved_repository(&row, cwd.as_deref());
+        let previous = row
+            .repository
+            .as_deref()
+            .filter(|_| row.repository_verified);
+        let scope_changed = approved != previous;
+        if scope_changed {
+            transaction.execute(
+                "UPDATE sources SET repository = ?2, repository_verified = ?3 WHERE source_id = ?1",
+                params![commit.source_id, approved, approved.is_some()],
+            )?;
+        }
+
         // A sweep revisits unchanged sources. Requeueing them would erase retry
         // backoff and let the first batch monopolize every extraction sweep.
         let evidence_changed = inserted > 0 || updated > 0 || corrected > 0;
@@ -525,7 +568,7 @@ impl Store {
              attempts = 0, next_attempt_ms = NULL, terminal_reason = NULL, updated_ms = ?4, \
              lease_token = NULL, lease_owner = NULL, lease_expires_ms = NULL \
              WHERE ?5",
-            params![commit.source_id, commit.generation, commit.offset, commit.now_ms, evidence_changed],
+            params![commit.source_id, commit.generation, commit.offset, commit.now_ms, evidence_changed || scope_changed],
         )?;
 
         transaction.commit()?;

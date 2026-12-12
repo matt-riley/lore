@@ -162,7 +162,13 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    // A daemon launched from a Git hook must inspect cwd, not the hook's repo.
     let output = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
         .args(args)
         .current_dir(cwd)
         .output()

@@ -8,13 +8,12 @@ import path from "node:path";
 import test from "node:test";
 
 import { loredBinary, startDaemon } from "./harness.mjs";
-import { requestStatus } from "../clients/js/status-client.mjs";
+import { parseOk, request, requestStatus } from "../clients/js/status-client.mjs";
 import { MODEL_TOOL_NAMES } from "../clients/js/model-tools.mjs";
 import { createHostSession, isRetryableTransportError } from "../clients/js/host-session.mjs";
 import { registerPiV2, parseSlashArgs } from "../clients/pi/register.mjs";
 import createLoreV2Extension, {
   buildCopilotHooks,
-  buildCopilotTools,
 } from "../clients/copilot/extension.mjs";
 import { resolveJournalPath, resolveLegacyJournalPaths, resolveSocketPath } from "../clients/js/endpoint.mjs";
 import { argsFromRest, retriesResponse } from "../clients/pi/register.mjs";
@@ -55,8 +54,7 @@ function fakePi() {
 async function waitForSocket(socket) {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     try {
-      await requestStatus(socket, { clientId: "test.host.wait" });
-      return;
+      return parseOk(await requestStatus(socket, { clientId: "test.host.wait" }));
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
@@ -79,7 +77,7 @@ async function withDaemon(t, options = {}) {
   });
   return {
     daemon,
-    options: { socketPath: daemon.socket, ...options },
+    options: { socketPath: daemon.socket, env: { LORE_V2_DATA_DIR: daemon.dir }, ...options },
   };
 }
 
@@ -546,6 +544,59 @@ test("copilot injects session and prompt context from the daemon", async (t) => 
   assert.equal(resolved, null, "an unresolved endpoint registers nothing");
 });
 
+test("Pi learns only its own workspace preferences without an explicit retain", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lore-pi-"));
+  const sessions = path.join(dir, "sessions");
+  const workspaces = ["amber", "indigo", "moved"].map((name) => {
+    const cwd = path.join(dir, name);
+    execFileSync("git", ["init", "-q", cwd]);
+    execFileSync("git", ["-C", cwd, "remote", "add", "origin", `git@example.org:team/${name}.git`]);
+    const folder = path.join(sessions, `--${cwd.slice(1).replaceAll("/", "-")}--`);
+    mkdirSync(folder, { recursive: true });
+    const content = `For this service, please prefer UTC timestamps in persisted ${name} records so ordering is stable.`;
+    writeFileSync(path.join(folder, "session.jsonl"), [
+      { type: "session", id: name, cwd },
+      { type: "message", message: { role: "user", content } },
+    ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+    return cwd;
+  });
+  const piWorkspaces = Object.fromEntries(workspaces.map((cwd) => [cwd, resolveRepositoryIdentity(cwd)]));
+  // The checkout was replaced after approval. Its historical sessions must not follow it.
+  execFileSync("git", ["-C", workspaces[2], "remote", "set-url", "origin", "git@example.org:team/amber.git"]);
+  const daemon = startDaemon({
+    dir,
+    env: { GIT_DIR: path.join(workspaces[0], ".git") },
+    sources: { roots: [{ rootId: "pi", client: "pi", path: sessions, piWorkspaces }] },
+  });
+  t.after(async () => {
+    await daemon.stop();
+    daemon.cleanup();
+  });
+  const { storeId } = await waitForSocket(daemon.socket);
+  const pi = fakePi();
+  const session = registerPiV2(pi, { socketPath: daemon.socket });
+  try {
+    for (const cwd of workspaces.slice(0, 2)) {
+      let context = "";
+      for (let attempt = 0; attempt < 100 && !context; attempt++) {
+        const capsule = await pi.hooks.get("session_start")({}, { sessionId: path.basename(cwd), cwd });
+        context = capsule?.message?.content ?? "";
+        if (!context) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.ok(context.includes(path.basename(cwd)), context);
+      for (const other of workspaces) {
+        if (other !== cwd) assert.ok(!context.includes(path.basename(other)), context);
+      }
+    }
+    const status = parseOk(await request(daemon.socket, "/v2/sources/status",
+      { limit: 10 }, { clientId: "test.pi", expectedStoreId: storeId }));
+    const moved = status.result.sources.find((source) => source.nativeSessionId === "moved");
+    assert.equal(moved?.repositoryVerified, false);
+  } finally {
+    await session.shutdownAll();
+  }
+});
+
 test("pi injects session and prompt context from the daemon and fails open", async (t) => {
   const { options } = await withDaemon(t);
   const pi = fakePi();
@@ -642,6 +693,14 @@ test("repository identity matches the shared fixtures and scopes local repos", (
     assert.equal(resolveRepositoryIdentity(dir), local, "the identity is stable across calls");
     execFileSync("git", ["-C", dir, "remote", "add", "origin", "git@github.com:Team/Repo.git"], { stdio: "pipe" });
     assert.equal(resolveRepositoryIdentity(dir), "github.com/Team/Repo");
+    const inherited = process.env.GIT_DIR;
+    try {
+      process.env.GIT_DIR = path.join(dir, ".git");
+      assert.equal(resolveRepositoryIdentity("/"), null, "an inherited Git directory cannot supply ownership");
+    } finally {
+      if (inherited === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = inherited;
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

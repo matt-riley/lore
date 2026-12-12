@@ -47,11 +47,17 @@ export function canonicalRemoteIdentity(value) {
  */
 export function resolveRepositoryIdentity(cwd, { exec = execFileSync, timeoutMs = 500 } = {}) {
   if (!cwd) return null;
+  // Match the daemon: a Git hook's environment must not select a different repository.
+  const env = { ...process.env };
+  for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]) {
+    delete env[key];
+  }
   const git = (args) =>
     String(
       exec("git", ["-C", String(cwd), ...args], {
         encoding: "utf8",
         timeout: timeoutMs,
+        env,
         stdio: ["ignore", "pipe", "ignore"],
       }) ?? "",
     ).trim();

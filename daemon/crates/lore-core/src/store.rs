@@ -491,6 +491,7 @@ pub struct Store {
     /// (started_ms, source_id, generation) key of the last one examined. Sources
     /// registered in one sweep share a timestamp, so the key needs its tie-breakers.
     digest_cursor: Mutex<Option<(i64, String, String)>>,
+    source_roots: Vec<crate::config::ResolvedSourceRoot>,
     /// Path of the SQLite file, used for pre-apply snapshots.
     store_path: PathBuf,
     limits: Limits,
@@ -514,6 +515,7 @@ impl Store {
             readers,
             next_reader: AtomicUsize::new(0),
             digest_cursor: Mutex::new(None),
+            source_roots: config.sources.roots.clone(),
             store_path: config.store_path.clone(),
             limits: config.limits.clone(),
             embedding_identity: config.embedding_identity.clone(),
@@ -534,6 +536,7 @@ impl Store {
             readers,
             next_reader: AtomicUsize::new(0),
             digest_cursor: Mutex::new(None),
+            source_roots: Vec::new(),
             store_path: path.to_path_buf(),
             limits: Limits::default(),
             embedding_identity: None,

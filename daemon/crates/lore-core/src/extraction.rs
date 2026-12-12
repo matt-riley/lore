@@ -146,7 +146,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
         r"(?i)\b(?:do not|don't)\s+(?:edit\s+(?:any\s+)?files?|make\s+(?:any\s+)?(?:code\s+)?changes?|run\s+(?:git\s+)?commit|run\s+git\b|commit(?:\s+(?:any\s+)?changes?)?|modify\s+(?:any\s+)?files?|change\s+(?:any\s+)?files?|touch\s+(?:any\s+)?files?)\b",
     ),
     task_request_start: regex(
-        r"(?i)^(?:please\s+)?(?:review|draft|audit|inspect|check\s+(?:if|whether|for|the|this|that|a|an|all)\b|find|search|analyze|examine|look\s+at|generate|write\s+(?:a|an)\s+(?:[a-z-]+\s+)?(?:commit|bug\s+report|reproduction|summary|test|script|function|draft|response|report|description|message|note|doc|review|patch)\b|explain\s+(?:how|what|why|the|this|that|to\s+me|whether|where)\b|tell\s+me\s+if|summarize)\b",
+        r"(?i)^(?:please\s+)?(?:read (?:the file|/|@)|make (?:the changes|sure)|i meant fix|clean up|create|(?:i want to )?improve|identify|add (?:an?|support)|answer this|(?:deeply )?evaluate|assess|use \w+ to (?:compare|inspect|review)|review|draft|audit|inspect|check\s+(?:my|if|whether|for|the|this|that|a|an|all)\b|find|search|analyze|examine|look\s+at|generate|write\s+(?:a|an)\s+(?:[a-z-]+\s+)?(?:commit|bug\s+report|reproduction|summary|test|script|function|draft|response|report|description|message|note|doc|review|patch)\b|explain\s+(?:how|what|why|the|this|that|to\s+me|whether|where)\b|tell\s+me\s+if|summarize)\b",
     ),
     incident_artifact: vec![
         regex(
@@ -899,6 +899,13 @@ fn decision_context(sentence: &str) -> Option<String> {
 }
 
 pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResult {
+    static TRANSCRIPT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^\[music\]"));
+    static NUMBERED_STEP: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^[ \t]*[0-9]+[.)][ \t]+"));
+    static PERSONAL_RULE: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"(?i)\b(?:(?:i|we) (?:really |always )?(?:prefer|work best with)|my preference is|(?:please )?remember that|from now on|going forward)\b",
+        )
+    });
     let mut result = ExtractionResult::default();
     for turn in turns {
         if matches!(
@@ -924,14 +931,21 @@ pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResul
             }
             continue;
         }
-        if turn.role != "user" {
+        let text = turn.text.trim_start();
+        if turn.role != "user" || TRANSCRIPT.is_match(text) {
             result.skipped += 1;
             continue;
         }
+        // Expanded prompts arrive as user turns. Keep explicit personal
+        // guidance, but don't learn the individual steps of a workflow.
+        let task = PATTERNS.task_request_start.is_match(text) || NUMBERED_STEP.is_match(text);
         let correction_lead = is_correction_lead(&turn.text);
         let mut last_rejection: Option<String> = None;
         let mut turn_has_proposal = false;
-        for sentence in split_sentences(&turn.text) {
+        for sentence in split_sentences(text) {
+            if task && !PERSONAL_RULE.is_match(&sentence) {
+                continue;
+            }
             // (h) "prefer bounded queues and never drop the request id" carries
             // a second, prohibition proposition.
             if let Some((head, prohibition)) = embedded_prohibition(&sentence)
@@ -1114,6 +1128,56 @@ mod tests {
             evidence_key: format!("key:{text}"),
             turn_index: 1,
             completeness: "complete".to_string(),
+        }
+    }
+
+    #[test]
+    fn one_off_commands_are_not_preferences() {
+        for text in [
+            "[Music] Welcome back. I prefer a single large change.",
+            "Assess this module. Check how this works. Run an existing test.",
+            "Make the changes and create the PR",
+            "Check my setup and tell me how to improve it",
+            "I meant fix the bugs and other recommendations",
+            "The plan is approved. Read /tmp/PLAN.md and implement it.",
+            "Use compare_designs to compare queues and streams. Choose a layout.",
+        ] {
+            assert!(
+                extract(Some("acme/app"), &[turn("user", text)])
+                    .proposals
+                    .is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversational_rules_survive_longer_turns() {
+        let result = extract(
+            Some("acme/app"),
+            &[turn(
+                "user",
+                "That makes sense. There is one important constraint. Deterministic checks should run in code.",
+            )],
+        );
+        assert_eq!(result.proposals.len(), 1);
+        assert_eq!(result.proposals[0].kind, "directive");
+    }
+
+    #[test]
+    fn task_instructions_are_not_standing_preferences() {
+        for task in [
+            "Ship the changes authorized for this task.\n\n1. Check CI. Report missing runs; report them explicitly.\n2. Push once. Record the SHA.",
+            "Inspect the path relative to the repository. Return a table. Never change this file.",
+            "Act as a reviewer.\n1. Read the diff. Prefer existing lint rules.\n2. Check CI. Include links.",
+        ] {
+            let text = format!("{task} I prefer UTC timestamps in logs.");
+            let result = extract(Some("acme/app"), &[turn("user", &text)]);
+            assert_eq!(result.proposals.len(), 1, "{:?}", result.proposals);
+            assert_eq!(
+                result.proposals[0].content,
+                "I prefer UTC timestamps in logs."
+            );
         }
     }
 

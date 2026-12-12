@@ -158,11 +158,15 @@ pub fn extract_pending(store: &Store, limit: usize, now: i64) -> ExtractionSweep
             .collect();
         // Only a verified repository may scope automatic guidance; an
         // unresolved identity stays unresolved and is never promoted global.
-        let repository = row
-            .repository_verified
-            .then(|| row.repository.clone())
-            .flatten();
-        let extraction = extract(repository.as_deref(), &turns);
+        let mut headers = records.iter().filter(|r| r.kind == "session");
+        let cwd = headers
+            .next()
+            .filter(|_| headers.next().is_none())
+            .map(|r| r.text.as_str());
+        let repository = row.repository.as_deref().filter(|repo| {
+            row.repository_verified && store.approved_repository(&row, cwd) == Some(*repo)
+        });
+        let extraction = extract(repository, &turns);
         match store.apply_proposals(
             &claim.source_id,
             &claim.generation,

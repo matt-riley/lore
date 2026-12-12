@@ -96,6 +96,8 @@ pub struct SourceRootFile {
     pub path: String,
     #[serde(default)]
     pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub pi_workspaces: std::collections::HashMap<String, String>,
 }
 
 /// Approved source discovery configuration.
@@ -133,6 +135,8 @@ pub struct ResolvedSourceRoot {
     pub client: String,
     pub path: PathBuf,
     pub repository: Option<String>,
+    /// Exact approved Pi working directories and their Git identities at startup.
+    pub pi_workspaces: std::collections::HashMap<String, String>,
 }
 
 /// Validated source capture settings.
@@ -630,7 +634,35 @@ fn resolve_sources(file: SourcesFile, base: &Path) -> CoreResult<ResolvedSources
                 "source root path must be absolute",
             ));
         }
+        let mut pi_workspaces = std::collections::HashMap::new();
+        for (cwd, expected) in &root.pi_workspaces {
+            let workspace = Path::new(cwd);
+            if root.client != "pi"
+                || root.repository.is_some()
+                || !workspace.is_absolute()
+                || expected.trim().is_empty()
+            {
+                return Err(CoreError::invalid(
+                    "SOURCE_ROOT_INVALID",
+                    "piWorkspaces requires absolute Git checkouts on a Pi root without repository",
+                ));
+            }
+            // Never run Git in a directory supplied by a transcript or RPC.
+            if !workspace.join(".git").exists() {
+                continue;
+            }
+            let identity = repository_identity::resolve_repository_identity(
+                repository_identity::ResolveInput {
+                    cwd: Some(workspace),
+                    ..Default::default()
+                },
+            );
+            if identity.as_ref() == Some(expected) {
+                pi_workspaces.insert(cwd.clone(), expected.clone());
+            }
+        }
         roots.push(ResolvedSourceRoot {
+            pi_workspaces,
             root_id: root.root_id.clone(),
             client: root.client.clone(),
             path,

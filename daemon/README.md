@@ -85,15 +85,30 @@ Source capture is off until a root is listed:
 {
   "sources": {
     "roots": [
-      { "rootId": "pi-sessions", "client": "pi", "path": "/Users/me/.pi/agent/sessions", "repository": "owner/name" }
+      { "rootId": "pi-sessions", "client": "pi", "path": "/Users/me/.pi/agent/sessions",
+        "piWorkspaces": { "/Users/me/code/shop": "github.com/acme/shop" } }
     ],
     "sweepSeconds": 60
   }
 }
 ```
 
-`repository` is optional and is the only path to `repositoryVerified`; path
-hints never set it.
+For a shared Pi sessions directory, opt in one trusted Git checkout at a
+time with `piWorkspaces`. At daemon startup Lore checks the absolute path
+against its Git identity (origin or the local Git common-directory hash).
+A session must have exactly one matching `cwd` header and be in Pi's
+corresponding session folder. Missing or changed checkouts stay unverified.
+Only list trusted checkouts and session directories. Lore never runs Git
+on a path taken from a transcript.
+
+Restart after changing the mapping or a checkout's origin. The next sweep
+can process **existing sessions** as well as new ones. Removing approval
+stops new repository-scoped extraction; it does not delete saved memories.
+A session from a subdirectory does not inherit approval.
+
+Use `repository` instead only for a root dedicated to one repository.
+Never assign it to a shared sessions directory. Registration hints cannot
+override either form of approval.
 
 `enabled: false` serves Status with `CONFIG_DISABLED` and rejects memory
 operations. Relative paths resolve against the config directory. A v1

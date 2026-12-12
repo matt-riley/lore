@@ -977,15 +977,12 @@ pub fn register_hinted_source(
     now_ms: i64,
 ) -> CoreResult<SourceRow> {
     let canonical = safe_source_path(root, path, true)?;
-    let (native, repository_verified, repository) = if root.client == "copilot" {
-        let repository = repository_hint
-            .and_then(normalize_repository_hint)
-            .or_else(|| root.repository.clone());
-        (
-            native_hint.map(str::to_string),
-            root.repository.is_some(),
-            repository,
-        )
+    let repository = root
+        .repository
+        .clone()
+        .or_else(|| repository_hint.and_then(normalize_repository_hint));
+    let native = if root.client == "copilot" {
+        native_hint.map(str::to_string)
     } else {
         // Bookkeeping records can precede the identifying one, so scan the same
         // bounded window as discovery before trusting any supplied hint.
@@ -999,14 +996,7 @@ pub fn register_hinted_source(
                 "native session identity does not match the source header",
             ));
         }
-        let repository = repository_hint
-            .and_then(normalize_repository_hint)
-            .or_else(|| root.repository.clone());
-        (
-            derived.or_else(|| native_hint.map(str::to_string)),
-            root.repository.is_some(),
-            repository,
-        )
+        derived.or_else(|| native_hint.map(str::to_string))
     };
     let identity = native
         .clone()
@@ -1019,7 +1009,7 @@ pub fn register_hinted_source(
         native.as_deref(),
         &canonical.to_string_lossy(),
         repository.as_deref(),
-        repository_verified,
+        root.repository.is_some(),
         &Uuid::new_v4().to_string(),
         parsers::PARSER_VERSION,
         now_ms,

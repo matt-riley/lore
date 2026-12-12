@@ -36,6 +36,7 @@ fn config(dir: &Path, client: &str, repository: Option<&str>) -> ResolvedConfig 
                 client: client.to_string(),
                 path: sources_dir(dir),
                 repository: repository.map(str::to_string),
+                pi_workspaces: Default::default(),
             }],
             sweep_seconds: 60,
             page_entries: 256,
@@ -557,6 +558,92 @@ fn unresolved_repository_hints_stay_unverified() {
     )
     .expect("register verified");
     assert!(verified.repository_verified);
+    assert_eq!(verified.repository.as_deref(), Some("owner/verified"));
+}
+
+#[test]
+fn pi_workspace_approval_reprocesses_existing_evidence_once_and_resists_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), "pi", None);
+    let folder = sources_dir(dir.path()).join("--work-project--");
+    std::fs::create_dir(&folder).unwrap();
+    let path = write(dir.path(), "--work-project--/session.jsonl", PI);
+    let store = Store::open(&config).unwrap();
+    let row = register(&store, &config, &path, None);
+    capture(&store, &config, &row, 2_000);
+    let claim = store
+        .claim_extraction_intent("test", "rules-v1", 1_000, 2_100)
+        .unwrap()
+        .unwrap();
+    assert!(store.complete_extraction(&claim, 0, 2_200).unwrap());
+    drop(store);
+
+    config.sources.roots[0]
+        .pi_workspaces
+        .insert("/work/project".into(), "example.org/team/project".into());
+    let store = Store::open(&config).unwrap();
+    let row = store.source_by_id(&row.source_id).unwrap().unwrap();
+    assert_eq!(capture(&store, &config, &row, 3_000).records, 0);
+    let claim = store
+        .claim_extraction_intent("test", "rules-v1", 1_000, 3_100)
+        .unwrap()
+        .unwrap();
+    let row = register_hinted_source(
+        &store,
+        &config.sources.roots[0],
+        &path,
+        None,
+        Some("wrong/project"),
+        3_200,
+    )
+    .unwrap();
+    assert!(row.repository_verified);
+    assert_eq!(row.repository.as_deref(), Some("example.org/team/project"));
+    capture(&store, &config, &row, 3_300);
+    assert!(store.complete_extraction(&claim, 1, 3_400).unwrap());
+    drop(store);
+
+    config.sources.roots[0].pi_workspaces.clear();
+    let store = Store::open(&config).unwrap();
+    assert_eq!(store.approved_repository(&row, Some("/work/project")), None);
+    capture(&store, &config, &row, 4_000);
+    assert!(
+        !store
+            .source_by_id(&row.source_id)
+            .unwrap()
+            .unwrap()
+            .repository_verified
+    );
+}
+
+#[test]
+fn pi_workspace_requires_one_matching_header_and_folder() {
+    for (folder, fixture) in [
+        ("--other--", PI.to_string()),
+        (
+            "--work-project--",
+            PI.replace("/work/project", "/work-project"),
+        ),
+        ("--work-project--", PI.repeat(2)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path(), "pi", None);
+        config.sources.roots[0]
+            .pi_workspaces
+            .insert("/work/project".into(), "example.org/team/project".into());
+        let store = Store::open(&config).unwrap();
+        std::fs::create_dir(sources_dir(dir.path()).join(folder)).unwrap();
+        let path = write(dir.path(), &format!("{folder}/session.jsonl"), &fixture);
+        let row = register(&store, &config, &path, None);
+        assert!(capture(&store, &config, &row, 2_000).records > 0);
+        assert!(
+            !store
+                .source_by_id(&row.source_id)
+                .unwrap()
+                .unwrap()
+                .repository_verified
+        );
+    }
 }
 
 #[test]

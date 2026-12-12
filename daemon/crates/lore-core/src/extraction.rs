@@ -146,7 +146,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
         r"(?i)\b(?:do not|don't)\s+(?:edit\s+(?:any\s+)?files?|make\s+(?:any\s+)?(?:code\s+)?changes?|run\s+(?:git\s+)?commit|run\s+git\b|commit(?:\s+(?:any\s+)?changes?)?|modify\s+(?:any\s+)?files?|change\s+(?:any\s+)?files?|touch\s+(?:any\s+)?files?)\b",
     ),
     task_request_start: regex(
-        r"(?i)^(?:please\s+)?(?:review|draft|audit|inspect|check\s+(?:if|whether|for|the|this|that|a|an|all)\b|find|search|analyze|examine|look\s+at|generate|write\s+(?:a|an)\s+(?:[a-z-]+\s+)?(?:commit|bug\s+report|reproduction|summary|test|script|function|draft|response|report|description|message|note|doc|review|patch)\b|explain\s+(?:how|what|why|the|this|that|to\s+me|whether|where)\b|tell\s+me\s+if|summarize)\b",
+        r"(?i)^(?:please\s+)?(?:read\s+[/@]|(?:read\s+the\s+file|make\s+(?:the\s+changes|sure)|i\s+meant\s+fix|clean\s+up|create|(?:i\s+want\s+to\s+)?improve|identify|add\s+(?:an?|support)|answer\s+this|(?:deeply\s+)?evaluate|assess|use\s+\w+\s+to\s+(?:compare|inspect|review)|review|draft|audit|inspect|check\s+(?:my|if|whether|for|the|this|that|a|an|all)\b|find|search|analyze|examine|look\s+at|generate|write\s+(?:a|an)\s+(?:[a-z-]+\s+)?(?:commit|bug\s+report|reproduction|summary|test|script|function|draft|response|report|description|message|note|doc|review|patch)\b|explain\s+(?:how|what|why|the|this|that|to\s+me|whether|where)\b|tell\s+me\s+if|summarize)\b)",
     ),
     incident_artifact: vec![
         regex(
@@ -899,6 +899,13 @@ fn decision_context(sentence: &str) -> Option<String> {
 }
 
 pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResult {
+    static TRANSCRIPT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)^\[music\]"));
+    static NUMBERED_STEP: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^[ \t]*[0-9]+[.)][ \t]+"));
+    static PERSONAL_RULE: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"(?i)\b(?:(?:i|we) (?:really |always )?(?:prefer|work best with)|my preference is|(?:please )?remember that|from now on|going forward)\b",
+        )
+    });
     let mut result = ExtractionResult::default();
     for turn in turns {
         if matches!(
@@ -924,26 +931,22 @@ pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResul
             }
             continue;
         }
-        if turn.role != "user" {
+        let text = turn.text.trim_start();
+        if turn.role != "user" || TRANSCRIPT.is_match(text) {
             result.skipped += 1;
             continue;
         }
+        // Expanded prompts arrive as user turns. Keep explicit personal
+        // guidance, but don't learn the individual steps of a workflow.
+        let sentences = split_sentences(text);
+        let task = NUMBERED_STEP.is_match(text)
+            || sentences
+                .first()
+                .is_some_and(|first| is_task_request(first));
         let correction_lead = is_correction_lead(&turn.text);
         let mut last_rejection: Option<String> = None;
         let mut turn_has_proposal = false;
-        for sentence in split_sentences(&turn.text) {
-            // (h) "prefer bounded queues and never drop the request id" carries
-            // a second, prohibition proposition.
-            if let Some((head, prohibition)) = embedded_prohibition(&sentence)
-                && let Some(proposal) = propose_from_sentence(&head, turn, repository)
-            {
-                result.proposals.push(proposal);
-                if let Some(rejected) = propose_from_sentence(&prohibition, turn, repository) {
-                    last_rejection = Some(rejected.content.clone());
-                    result.proposals.push(rejected);
-                }
-                continue;
-            }
+        for sentence in sentences {
             if let Some(mut proposal) = extract_decision(&sentence, turn, repository) {
                 let reversal = correction_lead || is_decision_reversal(&sentence);
                 if reversal
@@ -958,6 +961,21 @@ pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResul
                     proposal.correction = true;
                 }
                 result.proposals.push(proposal);
+                continue;
+            }
+            if task && !PERSONAL_RULE.is_match(&sentence) {
+                continue;
+            }
+            // (h) "prefer bounded queues and never drop the request id" carries
+            // a second, prohibition proposition.
+            if let Some((head, prohibition)) = embedded_prohibition(&sentence)
+                && let Some(proposal) = propose_from_sentence(&head, turn, repository)
+            {
+                result.proposals.push(proposal);
+                if let Some(rejected) = propose_from_sentence(&prohibition, turn, repository) {
+                    last_rejection = Some(rejected.content.clone());
+                    result.proposals.push(rejected);
+                }
                 continue;
             }
             if let Some(rejected) = &last_rejection {
@@ -1114,6 +1132,103 @@ mod tests {
             evidence_key: format!("key:{text}"),
             turn_index: 1,
             completeness: "complete".to_string(),
+        }
+    }
+
+    #[test]
+    fn one_off_commands_are_not_preferences() {
+        for text in [
+            "[Music] Welcome back. I prefer a single large change.",
+            "Assess this module. Check how this works. Run an existing test.",
+            "Make the changes and create the PR",
+            "Check my setup and tell me how to improve it",
+            "I meant fix the bugs and other recommendations",
+            "The plan is approved. Read /tmp/PLAN.md and implement it.",
+            "Use compare_designs to compare queues and streams. Choose a layout.",
+        ] {
+            assert!(
+                extract(Some("acme/app"), &[turn("user", text)])
+                    .proposals
+                    .is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn recurring_instruction_is_not_a_one_off_task() {
+        let rule = "Make sure every response includes a request ID.";
+        let result = extract(Some("acme/app"), &[turn("user", rule)]);
+        assert_eq!(result.proposals.len(), 1);
+        assert_eq!(result.proposals[0].content, rule);
+    }
+
+    #[test]
+    fn completed_decision_in_a_task_retires_the_previous_choice() {
+        let result = extract(
+            Some("acme/app"),
+            &[
+                turn("user", "We initially chose Redis for invalidations."),
+                turn(
+                    "user",
+                    "Review the storage module. We switched to PostgreSQL because Redis lost invalidations. Report the findings.",
+                ),
+            ],
+        );
+        assert_eq!(result.proposals.len(), 2);
+        let replacement = &result.proposals[1];
+        assert_eq!(replacement.kind, "decision");
+        assert!(replacement.content.contains("PostgreSQL"));
+        assert!(replacement.retires.contains(&result.proposals[0].topic_key));
+    }
+
+    #[test]
+    fn task_openers_handle_punctuation_and_irregular_spacing() {
+        for opener in [
+            "Read /.env",
+            "Read @.github/workflows/ci.yml",
+            "Read @/tmp/PLAN.md",
+            "Clean  up",
+            "Make\tsure",
+            "Add\nsupport",
+        ] {
+            let text = format!("{opener}. Report the findings.");
+            assert!(
+                extract(Some("acme/app"), &[turn("user", &text)])
+                    .proposals
+                    .is_empty(),
+                "{opener}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversational_rules_survive_longer_turns() {
+        let result = extract(
+            Some("acme/app"),
+            &[turn(
+                "user",
+                "That makes sense. There is one important constraint. Deterministic checks should run in code.",
+            )],
+        );
+        assert_eq!(result.proposals.len(), 1);
+        assert_eq!(result.proposals[0].kind, "directive");
+    }
+
+    #[test]
+    fn task_instructions_are_not_standing_preferences() {
+        for task in [
+            "Ship the changes authorized for this task.\n\n1. Check CI. Report missing runs; report them explicitly.\n2. Push once. Record the SHA.",
+            "Inspect the path relative to the repository. Return a table. Never change this file.",
+            "Act as a reviewer.\n1. Read the diff. Prefer existing lint rules.\n2. Check CI. Include links.",
+        ] {
+            let text = format!("{task} I prefer UTC timestamps in logs.");
+            let result = extract(Some("acme/app"), &[turn("user", &text)]);
+            assert_eq!(result.proposals.len(), 1, "{:?}", result.proposals);
+            assert_eq!(
+                result.proposals[0].content,
+                "I prefer UTC timestamps in logs."
+            );
         }
     }
 

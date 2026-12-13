@@ -1172,9 +1172,9 @@ impl Store {
                 truncated = true;
             }
             omitted += section_omitted as u64;
-            remaining = remaining.saturating_sub(text.len() + 1);
             included.extend(items.iter().take(taken).map(|record| (*record).clone()));
             if taken > 0 {
+                remaining = remaining.saturating_sub(text.len() + 1);
                 rendered_sections.push(RecallSection {
                     id: section_id.to_string(),
                     memory_ids: items

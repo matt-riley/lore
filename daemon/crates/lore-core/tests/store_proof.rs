@@ -803,6 +803,26 @@ fn standing_matches_do_not_spend_the_topical_limit_or_yield_protected_bytes() {
 }
 
 #[test]
+fn empty_standing_sections_do_not_charge_a_separator_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    for (kind, body) in [
+        ("directive", "This directive is too long to render."),
+        ("user_identity", "id"),
+        ("user_preference", "pr"),
+        ("recurring_mistake", "reminder"),
+    ] {
+        let mut params = retain(kind, body, Scope::Global, None);
+        params.kind = kind.into();
+        store.retain("client-a", &params, 1_000).unwrap();
+    }
+    remember(&store, "topic", "zephyr for staging");
+    let result = store.recall(&recall("zephyr"), 2_000, 1, 30, None).unwrap();
+    assert_eq!(result.context, "- id\n- pr\n- zephyr for staging");
+    assert_eq!(result.diagnostics.mandatory_omitted, 2);
+}
+
+#[test]
 fn project_preferences_survive_a_crowded_standing_context() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path());

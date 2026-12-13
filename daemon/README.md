@@ -96,6 +96,12 @@ Source capture is off until a root is listed:
 }
 ```
 
+The v2 Pi adapter omits complete memory bullets already visible on the active
+branch. After compaction or a branch switch, missing bullets can return on
+the next recall. This changes prompt assembly, not stored memories. Automatic
+extraction skips Codex approval-history envelopes and recognizes one-off
+audit requests separately from explicit standing preferences.
+
 For a shared Pi sessions directory, opt in one trusted Git checkout at a
 time with `piWorkspaces`. At daemon startup Lore checks the absolute path
 against its Git identity (origin or the local Git common-directory hash).

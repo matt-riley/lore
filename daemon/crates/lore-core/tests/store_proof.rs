@@ -121,6 +121,50 @@ fn idempotent_retries_return_the_original_receipt() {
 }
 
 #[test]
+fn deep_validation_sees_the_current_index_after_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let memory_id = remember(&store, "one", "Ephemeral content.");
+    remember(&store, "two", "Persistent content.");
+    for _ in 0..4 {
+        assert_eq!(store.admin_validate(true).unwrap()["ok"], true);
+    }
+    store
+        .forget(
+            "client-a",
+            &ForgetParams {
+                idempotency_key: "forget".into(),
+                memory_id,
+                reason: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    for _ in 0..4 {
+        let result = store.admin_validate(true).unwrap();
+        assert_eq!(result["integrity"], "ok");
+        assert_eq!(result["activeMemories"], 1);
+    }
+}
+
+#[test]
+fn deep_validation_still_detects_a_damaged_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    remember(&store, "one", "Original content.");
+    // Corrupt only the fixture's shadow content, leaving the index untouched.
+    let db = rusqlite::Connection::open(dir.path().join("lore-v2.db")).unwrap();
+    assert_eq!(
+        db.execute("UPDATE memory_fts_content SET c0 = 'different'", [])
+            .unwrap(),
+        1
+    );
+    let result = store.admin_validate(true).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_ne!(result["integrity"], "ok");
+}
+
+#[test]
 fn forget_hides_the_memory_and_is_idempotent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = open(dir.path());

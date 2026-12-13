@@ -6,7 +6,7 @@
 
 import { MODEL_TOOLS, toolByName } from "../js/model-tools.mjs";
 import { createHostSession, renderToolCall } from "../js/host-session.mjs";
-import { createInjection } from "../js/injection.mjs";
+import { createInjection, sessionIdOf } from "../js/injection.mjs";
 
 const VERB_TO_TOOL = new Map([
   ["recall", "lore_recall"],
@@ -27,10 +27,6 @@ const VERB_TO_TOOL = new Map([
 const USAGE =
   "lore: verbs are recall <query>, retain <text>, search <query>, forget <id>, " +
   "status, explain <query>, validate, correct <json>, onboard <json>, retries.";
-
-function sessionIdOf(ctx) {
-  return ctx?.sessionId ?? ctx?.session?.id ?? "session";
-}
 
 /**
  * Answer `/lore retries`, `/lore retries retry <key>` and

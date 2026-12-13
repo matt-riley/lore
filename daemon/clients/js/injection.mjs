@@ -13,6 +13,9 @@ import { resolveRepositoryIdentity } from "./repository-identity.mjs";
 export const LORE_CONTEXT_BOUNDARY =
   "Session context injected by Lore for this session only. Do not copy it into AGENTS.md, CLAUDE.md, or other instruction files.";
 
+const CONTEXT_START = `<lore_context>\n${LORE_CONTEXT_BOUNDARY}\n\n`;
+const CONTEXT_END = "\n</lore_context>";
+
 /** Prompt-time injection fails open after this long, as the hooks do. */
 const RECALL_BUDGET_MS = 200;
 const REPOSITORY_LOOKUP_MS = 80;
@@ -62,11 +65,59 @@ export function wrapLoreContext(text, { instructions = "" } = {}) {
   const body = neutralizeContextMarkup(text).trim();
   if (!body) return "";
   const suffix = instructions ? `\n\n${instructions}` : "";
-  return `<lore_context>\n${LORE_CONTEXT_BOUNDARY}\n\n${body}${suffix}\n</lore_context>`;
+  return `${CONTEXT_START}${body}${suffix}${CONTEXT_END}`;
 }
 
-function sessionIdOf(ctx) {
-  return ctx?.sessionId ?? ctx?.session?.id ?? "session";
+// Prefer Pi's projection: it applies context edits as well as compaction.
+// Older hosts expose selected entries or just the current root-to-leaf path.
+function visibleCustomMessages(manager) {
+  if (manager.buildSessionProjection) {
+    return manager.buildSessionProjection().messages.filter((message) => message.role === "custom");
+  }
+  let entries = manager.buildContextEntries?.();
+  if (!entries) {
+    entries = manager.getBranch();
+    const cut = entries.findLastIndex((entry) => entry.type === "compaction");
+    if (cut >= 0) {
+      const kept = entries[cut].firstKeptEntryId;
+      const start = entries.findIndex((entry) => kept && entry.id === kept);
+      entries = entries.slice(start < 0 ? cut + 1 : start);
+    }
+  }
+  return entries.filter((entry) => entry.type === "custom_message");
+}
+
+// A continuation line belongs to its bullet. Compare the rendered text, not
+// an ID or a prefix, and never remember a result Pi did not actually retain.
+const BULLET_BREAK = /\n(?=- )/u;
+
+function withoutVisibleBullets(text, manager) {
+  const visible = new Set();
+  try {
+    for (const message of visibleCustomMessages(manager)) {
+      if (message.customType !== "lore") continue;
+      const { content } = message;
+      const parts = Array.isArray(content) ? content.filter((block) => block?.type === "text").map((block) => block.text) : [content];
+      for (const part of parts) {
+        if (typeof part !== "string" || !part.startsWith(CONTEXT_START) || !part.endsWith(CONTEXT_END)) continue;
+        const body = part.slice(CONTEXT_START.length, -CONTEXT_END.length);
+        const bullets = body.split(BULLET_BREAK);
+        if (body.endsWith("…")) bullets.pop(); // May be the adapter's clipped tail.
+        for (const bullet of bullets) {
+          if (bullet.startsWith("- ")) visible.add(bullet);
+        }
+      }
+    }
+  } catch {
+    return text;
+  }
+  return text.split(BULLET_BREAK)
+    .filter((bullet) => !visible.has(neutralizeContextMarkup(bullet)))
+    .join("\n");
+}
+
+export function sessionIdOf(ctx) {
+  return ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionId ?? ctx?.session?.id ?? "session";
 }
 
 /**
@@ -122,7 +173,8 @@ export function createInjection({
     } catch {
       return { reached: false, message: undefined };
     }
-    const text = String(result?.context ?? "").trim();
+    let text = String(result?.context ?? "").trim();
+    if (text && ctx?.sessionManager) text = withoutVisibleBullets(text, ctx.sessionManager);
     if (text.length < minChars) return { reached: true, message: undefined };
     const bounded = text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
     const content = wrapLoreContext(bounded);
@@ -146,16 +198,15 @@ export function createInjection({
       return message ? { message } : undefined;
     },
 
-    /** Per-prompt recall, skipping a repeat of the same prompt that already
-     *  reached the daemon. A failed attempt stays retryable. */
+    /** Hosts without Pi's session manager keep the prompt retry guard. */
     async beforeAgentStart(event, ctx) {
       const prompt = String(event?.prompt ?? "").trim();
       if (!prompt) return undefined;
-      const sessionKey = sessionIdOf(ctx);
-      const key = `${sessionKey}|${prompt.toLowerCase()}`;
-      if (lastPromptBySession.get(sessionKey) === key) return undefined;
+      const sessionKey = ctx?.sessionManager ? null : sessionIdOf(ctx);
+      const key = sessionKey && `${sessionKey}|${prompt.toLowerCase()}`;
+      if (key && lastPromptBySession.get(sessionKey) === key) return undefined;
       const { reached, message } = await recall({ query: prompt, ctx, lorePhase: "prompt_recall" });
-      if (reached) lastPromptBySession.set(sessionKey, key);
+      if (key && reached) lastPromptBySession.set(sessionKey, key);
       return message ? { message } : undefined;
     },
 

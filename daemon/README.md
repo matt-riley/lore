@@ -47,7 +47,10 @@ user and assistant evidence into scoped automatic memories with evidence
 links, suppression checks and correction supersession; recall assembles
 directives, identity and style, preferences, then reminders about recurring
 mistakes before topical results. Preferences for the current repository come
-before global preferences. Automatically inferred guidance backed only by
+before global preferences. The result limit applies to distinct topical hits,
+not standing rows. The first fitting ranked hit may displace recurring
+reminders, never directives, identity or preferences. Omitted reminders count
+toward mandatory truncation diagnostics. Automatically inferred guidance backed only by
 v1 imports remains searchable but is not treated as a standing instruction.
 
 With `providers.embeddings.enabled`, a background worker reconciles eligible

@@ -705,6 +705,123 @@ fn store_files_are_owner_only_even_when_a_looser_file_already_exists() {
     }
 }
 
+const NO_VECTOR: lore_core::store::SemanticInput<'static> = lore_core::store::SemanticInput {
+    identity: "",
+    vector: None,
+    min_similarity: 0.0,
+    fallback_reason: Some("DISABLED"),
+    cache_state: "disabled",
+};
+
+#[test]
+fn crowded_standing_context_leaves_room_for_the_ranked_repo_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let add = |kind: &str, body: &str, scope, repo| {
+        let mut params = retain(body, body, scope, repo);
+        params.kind = kind.into();
+        store.retain("client-a", &params, 1_000).unwrap().memory_id
+    };
+    add("directive", "Redact secrets.", Scope::Global, None);
+    add("user_identity", "Call me Sam.", Scope::Global, None);
+    add("user_preference", &"p".repeat(229), Scope::Global, None);
+    for i in 0..33 {
+        add(
+            "recurring_mistake",
+            &format!("Reminder {i:02}: {}", "r".repeat(223)),
+            Scope::Global,
+            None,
+        );
+    }
+    let body = "Zephyr uses a separate staging database.\n- Check the café logs.";
+    let hit = add("note", body, Scope::Repo, Some("acme/ui"));
+    add("note", "Zephyr", Scope::Repo, Some("acme/api"));
+    let mut params = recall("unmatched");
+    params.repository = Some("acme/ui".into());
+    let standing = store.recall(&params, 2_000, 6, 8_192, None).unwrap();
+    assert_eq!(standing.records.len(), 36);
+    assert_eq!(standing.context.len(), 8_151);
+
+    params.query = "zephyr".into();
+    let snapshot = store.lexical_snapshot(&params, 2_000, None).unwrap();
+    for result in [
+        store.recall(&params, 2_000, 6, 8_192, None).unwrap(),
+        store
+            .recall_fused(&params, 2_000, 6, 8_192, Some(&snapshot), NO_VECTOR, None)
+            .unwrap(),
+    ] {
+        let topical = result.sections.iter().find(|s| s.id == "topical").unwrap();
+        assert_eq!(topical.memory_ids, std::slice::from_ref(&hit));
+        assert_eq!(result.records.len(), 36);
+        assert_eq!(result.records.last().unwrap().id, hit);
+        assert!(
+            result
+                .context
+                .starts_with("- Redact secrets.\n- Call me Sam.\n")
+        );
+        assert!(
+            result
+                .context
+                .ends_with("database.\n  - Check the café logs.")
+        );
+        assert!(result.context.len() <= 8_192);
+        assert!(result.diagnostics.mandatory_truncated);
+        assert_eq!(result.diagnostics.mandatory_omitted, 1);
+        assert_eq!(result.diagnostics.omitted_count, 1);
+    }
+}
+
+#[test]
+fn standing_matches_do_not_spend_the_topical_limit_or_yield_protected_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    for (kind, body) in [
+        ("directive", "Redact secrets."),
+        ("user_identity", "Call me Sam."),
+        ("user_preference", "Prefer brevity."),
+        ("recurring_mistake", "Do not forget the check."),
+    ] {
+        let mut params = retain(kind, body, Scope::Global, None);
+        params.kind = kind.into();
+        store.retain("client-a", &params, 1_000).unwrap();
+    }
+    let note = "The vault stores build secrets for staging.";
+    remember(&store, "vault", note);
+    let protected = "- Redact secrets.\n- Call me Sam.\n- Prefer brevity.";
+    let exact = format!("{protected}\n- {note}");
+    let query = recall("secrets");
+    let run = |bytes| {
+        store
+            .recall_fused(&query, 2_000, 1, bytes, None, NO_VECTOR, None)
+            .unwrap()
+    };
+    assert_eq!(run(exact.len() as u32).context, exact);
+    assert_eq!(
+        run(exact.len() as u32 - 1).context,
+        format!("{protected}\n- Do not forget the check.")
+    );
+}
+
+#[test]
+fn empty_standing_sections_do_not_charge_a_separator_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    for (kind, body) in [
+        ("directive", "This directive is too long to render."),
+        ("user_identity", "id"),
+        ("user_preference", "pr"),
+        ("recurring_mistake", "reminder"),
+    ] {
+        let mut params = retain(kind, body, Scope::Global, None);
+        params.kind = kind.into();
+        store.retain("client-a", &params, 1_000).unwrap();
+    }
+    remember(&store, "topic", "zephyr for staging");
+    let result = store.recall(&recall("zephyr"), 2_000, 1, 30, None).unwrap();
+    assert_eq!(result.context, "- id\n- pr\n- zephyr for staging");
+    assert_eq!(result.diagnostics.mandatory_omitted, 2);
+}
+
 #[test]
 fn project_preferences_survive_a_crowded_standing_context() {
     let dir = tempfile::tempdir().unwrap();

@@ -1058,17 +1058,15 @@ impl Store {
         result
     }
 
-    /// Required context sections: standing guidance and identity, assembled
-    /// independently of topical similarity and protected before topical
-    /// material. Reminders follow directives, identity and preferences.
-    fn required_context(
+    /// Standing shortlist independent of topical similarity. Reminders follow
+    /// directives, identity and preferences.
+    fn standing_records(
         &self,
         connection: &Connection,
         params: &RecallParams,
         now_ms: i64,
-        budget: usize,
         deadline: Option<Instant>,
-    ) -> CoreResult<RequiredContext> {
+    ) -> CoreResult<Vec<MemoryRecord>> {
         // Global auto guidance and tasks supported only by v1 imports
         // remain searchable, but aren't instructions for every session.
         let mut sql = String::from(
@@ -1134,6 +1132,10 @@ impl Store {
         drop(statement);
         ensure_within(deadline)?;
 
+        Ok(records)
+    }
+
+    fn render_required(records: &[MemoryRecord], budget: usize) -> RequiredContext {
         let sections: [(&str, &[&str]); 4] = [
             (
                 "directives",
@@ -1170,9 +1172,9 @@ impl Store {
                 truncated = true;
             }
             omitted += section_omitted as u64;
-            remaining = remaining.saturating_sub(text.len() + 1);
             included.extend(items.iter().take(taken).map(|record| (*record).clone()));
             if taken > 0 {
+                remaining = remaining.saturating_sub(text.len() + 1);
                 rendered_sections.push(RecallSection {
                     id: section_id.to_string(),
                     memory_ids: items
@@ -1186,13 +1188,56 @@ impl Store {
                 rendered_text.push(text);
             }
         }
-        Ok(RequiredContext {
+        RequiredContext {
             records: included,
             sections: rendered_sections,
             text: rendered_text.join("\n"),
             omitted,
             truncated,
-        })
+        }
+    }
+
+    fn select_topical(
+        standing: &[MemoryRecord],
+        required: &mut RequiredContext,
+        mut ranked: Vec<MemoryRecord>,
+        limit: u32,
+        budget: usize,
+    ) -> (Vec<MemoryRecord>, usize) {
+        let distinct = |required: &RequiredContext, ranked: &mut Vec<MemoryRecord>| {
+            let bodies: HashSet<_> = required.records.iter().map(|r| r.content.trim()).collect();
+            ranked.retain(|r| !bodies.contains(r.content.trim()));
+        };
+        distinct(required, &mut ranked);
+        // Reserve only the first whole, distinct hit, never at the expense of
+        // directives, identity or preferences. Oversized hits change nothing.
+        if let Some(first) = ranked
+            .first()
+            .filter(|_| limit > 0 && !required.text.is_empty())
+        {
+            let protected: usize = required
+                .sections
+                .iter()
+                .filter(|s| s.id != "recurring_mistakes")
+                .map(|s| s.text.len() + 1)
+                .sum();
+            let (line, included, _) = retrieval::render_topical(
+                std::slice::from_ref(&first.content),
+                budget.saturating_sub(protected),
+            );
+            let available = budget.saturating_sub(line.len() + 1);
+            if included > 0 && required.text.len() > available {
+                *required = Self::render_required(standing, available);
+                // A shorter section can now fit a previously omitted reminder.
+                distinct(required, &mut ranked);
+            }
+        }
+        ranked.truncate(limit as usize);
+        let separator = usize::from(!required.text.is_empty());
+        (
+            ranked,
+            budget.saturating_sub(required.text.len() + separator),
+        )
     }
 
     fn recall_on(
@@ -1239,13 +1284,8 @@ impl Store {
             },
         };
 
-        let required = self.required_context(
-            &transaction,
-            params,
-            now_ms,
-            context_bytes as usize,
-            deadline,
-        )?;
+        let standing = self.standing_records(&transaction, params, now_ms, deadline)?;
+        let mut required = Self::render_required(&standing, context_bytes as usize);
 
         if terms.is_empty() {
             let mut result = base(
@@ -1270,19 +1310,13 @@ impl Store {
         ensure_within(deadline)?;
 
         let truncated = pool.len() >= self.limits.candidate_pool;
-        let topical_budget = (context_bytes as usize).saturating_sub(required.text.len() + 1);
-        // A required item can also match the query; its text is already in the
-        // context, so the topical section must not repeat it.
-        let required_bodies: std::collections::HashSet<String> = required
-            .records
-            .iter()
-            .map(|record| record.content.trim().to_string())
-            .collect();
-        let mut topical_selected: Vec<MemoryRecord> = pool
-            .into_iter()
-            .filter(|record| !required_bodies.contains(record.content.trim()))
-            .take((limit as usize).saturating_sub(required.records.len()))
-            .collect();
+        let (mut topical_selected, topical_budget) = Self::select_topical(
+            &standing,
+            &mut required,
+            pool,
+            limit,
+            context_bytes as usize,
+        );
         let mut mandatory_truncated = required.truncated;
         let mut mandatory_omitted = required.omitted;
         let mut omitted = 0u64;
@@ -1582,6 +1616,11 @@ impl Store {
                 .then_with(|| left.2.cmp(&right.2))
                 .then_with(|| left.0.cmp(&right.0))
         });
+        let standing = self.standing_records(&transaction, params, now_ms, deadline)?;
+        let mut required = Self::render_required(&standing, context_bytes as usize);
+        // Already represented hits must not consume the topical shortlist.
+        let represented: HashSet<_> = required.records.iter().map(|r| r.id.as_str()).collect();
+        fused.retain(|(id, _, _)| !represented.contains(id.as_str()));
         fused.truncate(limit as usize);
 
         // Materialize complete records in fused order from this snapshot.
@@ -1613,23 +1652,6 @@ impl Store {
             }
         }
 
-        // Identical bodies can arrive as several distinct ids (v1 history and
-        // re-extraction), and a required item can also be a topical hit. The
-        // same text must not be rendered twice in one prompt.
-        let mut selected = collapse_duplicates(selected);
-        let required = self.required_context(
-            &transaction,
-            params,
-            now_ms,
-            context_bytes as usize,
-            deadline,
-        )?;
-        let required_bodies: std::collections::HashSet<String> = required
-            .records
-            .iter()
-            .map(|record| record.content.trim().to_string())
-            .collect();
-        selected.retain(|record| !required_bodies.contains(record.content.trim()));
         if terms.is_empty() {
             let mut result = RecallResult {
                 records: required.records,
@@ -1656,6 +1678,13 @@ impl Store {
             return Ok(result);
         }
 
+        let (mut selected, topical_budget) = Self::select_topical(
+            &standing,
+            &mut required,
+            collapse_duplicates(selected),
+            limit,
+            context_bytes as usize,
+        );
         let vector_contribution = selected
             .iter()
             .filter(|record| vector_ids.contains(&record.id))
@@ -1672,7 +1701,6 @@ impl Store {
         // Bound the encoded response; required sections render first and
         // topical records are dropped before any required item.
         let mut omitted = 0u64;
-        let topical_budget = (context_bytes as usize).saturating_sub(required.text.len() + 1);
         let mut mandatory_truncated = required.truncated;
         let mut mandatory_omitted = required.omitted;
         let mut mandatory = required.records.clone();

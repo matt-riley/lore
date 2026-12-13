@@ -45,7 +45,10 @@ then include `sources.register`, `sources.hint`, `sources.status` and
 `extraction.retry`. Deterministic rules (version `rules-v1`) turn verified
 user and assistant evidence into scoped automatic memories with evidence
 links, suppression checks and correction supersession; recall assembles
-mandatory directives/identity/preferences before topical results.
+directives, identity and style, preferences, then reminders about recurring
+mistakes before topical results. Preferences for the current repository come
+before global preferences. Automatically inferred guidance backed only by
+v1 imports remains searchable but is not treated as a standing instruction.
 
 With `providers.embeddings.enabled`, a background worker reconciles eligible
 memories into materialized jobs, embeds them in bounded batches and stores

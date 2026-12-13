@@ -706,6 +706,111 @@ fn store_files_are_owner_only_even_when_a_looser_file_already_exists() {
 }
 
 #[test]
+fn project_preferences_survive_a_crowded_standing_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let add = |kind: &str, body: &str, scope, repo| {
+        let mut params = retain(body, body, scope, repo);
+        params.kind = kind.into();
+        store.retain("client-a", &params, 1_000).unwrap().memory_id
+    };
+    let id = add(
+        "user_preference",
+        "Prefer native controls.",
+        Scope::Repo,
+        Some("acme/ui"),
+    );
+    let db = rusqlite::Connection::open(dir.path().join("lore-v2.db")).unwrap();
+    db.execute(
+        "UPDATE memories SET authority = 'auto' WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    add("directive", "Redact secrets.", Scope::Global, None);
+    add("user_identity", "Call me Sam.", Scope::Global, None);
+    add(
+        "user_preference",
+        "Prefer short answers with examples.",
+        Scope::Global,
+        None,
+    );
+    for i in 0..65 {
+        add(
+            "recurring_mistake",
+            &format!("Reminder {i}: check the migration."),
+            Scope::Global,
+            None,
+        );
+    }
+
+    let mut params = recall("zebra");
+    params.repository = Some("acme/ui".into());
+    let result = store.recall(&params, 2_000, 32, 64, None).unwrap();
+    assert_eq!(
+        result.context,
+        "- Redact secrets.\n- Call me Sam.\n- Prefer native controls."
+    );
+    assert!(result.diagnostics.mandatory_truncated);
+    assert!(result.sections.iter().any(|s| s.memory_ids.contains(&id)));
+
+    let roomy = store.recall(&params, 2_000, 64, 8192, None).unwrap();
+    assert!(roomy.context.contains("Reminder"));
+    params.repository = Some("acme/api".into());
+    let foreign = store.recall(&params, 2_000, 64, 8192, None).unwrap();
+    assert!(!foreign.context.contains("native controls"));
+
+    // Even a full shortlist of project preferences cannot evict directives or identity.
+    params.repository = Some("acme/ui".into());
+    for i in 0..65 {
+        add(
+            "user_preference",
+            &format!("Theme {i}"),
+            Scope::Repo,
+            Some("acme/ui"),
+        );
+    }
+    let crowded = store.recall(&params, 2_000, 32, 64, None).unwrap();
+    assert!(
+        crowded
+            .context
+            .starts_with("- Redact secrets.\n- Call me Sam.\n")
+    );
+}
+
+#[test]
+fn imported_automatic_tasks_are_topical_until_supported_by_current_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let mut task = retain(
+        "old",
+        "Pause the zephyr rollout.",
+        Scope::Repo,
+        Some("acme/ui"),
+    );
+    task.kind = "directive".into();
+    let id = store.retain("client-a", &task, 1000).unwrap().memory_id;
+    let db = rusqlite::Connection::open(dir.path().join("lore-v2.db")).unwrap();
+    db.execute(
+        "UPDATE memories SET authority = 'auto' WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    let evidence = |source| {
+        db.execute("INSERT INTO memory_evidence (memory_id, source_id, generation, evidence_key, created_ms) VALUES (?1, ?2, 'g', 'key', 1000)", rusqlite::params![id, source]).unwrap();
+    };
+    let context = |query| {
+        let mut params = recall(query);
+        params.repository = Some("acme/ui".into());
+        store.recall(&params, 2000, 6, 8192, None).unwrap().context
+    };
+    evidence("v1-import");
+    assert!(!context("zebra").contains("zephyr"));
+    assert!(context("zephyr").contains("zephyr"));
+    evidence("current");
+    assert!(context("zebra").contains("zephyr"));
+}
+
+#[test]
 fn auto_extracted_global_directives_stay_out_of_standing_context() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = open(dir.path());

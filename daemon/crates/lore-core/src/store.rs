@@ -1060,7 +1060,7 @@ impl Store {
 
     /// Required context sections: standing guidance and identity, assembled
     /// independently of topical similarity and protected before topical
-    /// material. Sections are ordered directives -> identity -> preferences.
+    /// material. Reminders follow directives, identity and preferences.
     fn required_context(
         &self,
         connection: &Connection,
@@ -1069,9 +1069,8 @@ impl Store {
         budget: usize,
         deadline: Option<Instant>,
     ) -> CoreResult<RequiredContext> {
-        // Auto-extracted global directives are task instructions from one-off
-        // chats, not standing guidance: they stay out of every session and
-        // remain available to topical recall. Identity still reaches everywhere.
+        // Global auto guidance and tasks supported only by v1 imports
+        // remain searchable, but aren't instructions for every session.
         let mut sql = String::from(
             "SELECT m.id, m.kind, m.content, m.scope, m.repository, m.authority, m.confidence, \
              m.created_ms, m.updated_ms, m.expires_at_ms, m.source_session_id, m.tags_json \
@@ -1079,8 +1078,12 @@ impl Store {
              AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?1) \
              AND m.kind IN ('directive', 'rejected_approach', 'commitment', 'assistant_identity', \
              'user_identity', 'interaction_style', 'recurring_mistake', 'user_preference') \
-             AND NOT (m.authority = 'auto' AND m.scope = 'global' \
-             AND m.kind IN ('directive', 'rejected_approach', 'commitment', 'user_preference'))",
+             AND NOT (m.authority = 'auto' \
+             AND m.kind IN ('directive', 'rejected_approach', 'commitment', 'user_preference') \
+             AND (m.scope = 'global' OR (\
+                 EXISTS (SELECT 1 FROM memory_evidence e WHERE e.memory_id = m.id AND e.source_id = 'v1-import') \
+                 AND NOT EXISTS (SELECT 1 FROM memory_evidence e WHERE e.memory_id = m.id \
+                     AND e.source_id <> 'v1-import' AND e.retired_ms IS NULL))))",
         );
         let mut values: Vec<Value> = vec![Value::Integer(now_ms)];
         match params.repository.as_deref() {
@@ -1094,8 +1097,19 @@ impl Store {
                 values.push(Value::Integer(i64::from(params.include_other_repositories)));
             }
         }
+        // Apply priority before the cap too: a long history of manual
+        // reminders must not crowd project guidance out of the shortlist.
         sql.push_str(
-            " ORDER BY CASE m.authority WHEN 'manual' THEN 0 ELSE 1 END, m.updated_ms DESC, m.id ASC LIMIT 64",
+            " ORDER BY CASE WHEN m.kind IN ('directive', 'rejected_approach', 'commitment') THEN 0 \
+             WHEN m.kind = 'user_preference' THEN 2 WHEN m.kind = 'recurring_mistake' THEN 3 ELSE 1 END, ",
+        );
+        if params.repository.is_some() {
+            sql.push_str(
+                "CASE WHEN m.kind = 'user_preference' AND m.repository = ?2 THEN 0 ELSE 1 END, ",
+            );
+        }
+        sql.push_str(
+            "CASE m.authority WHEN 'manual' THEN 0 ELSE 1 END, m.updated_ms DESC, m.id ASC LIMIT 64",
         );
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(values.iter()), |row| {
@@ -1120,21 +1134,17 @@ impl Store {
         drop(statement);
         ensure_within(deadline)?;
 
-        let sections: [(&str, &[&str]); 3] = [
+        let sections: [(&str, &[&str]); 4] = [
             (
                 "directives",
                 &["directive", "rejected_approach", "commitment"],
             ),
             (
                 "identity",
-                &[
-                    "assistant_identity",
-                    "user_identity",
-                    "interaction_style",
-                    "recurring_mistake",
-                ],
+                &["assistant_identity", "user_identity", "interaction_style"],
             ),
             ("preferences", &["user_preference"]),
+            ("recurring_mistakes", &["recurring_mistake"]),
         ];
         let mut remaining = budget;
         let mut included: Vec<MemoryRecord> = Vec::new();

@@ -181,8 +181,13 @@ impl Store {
     /// Integrity and schema validation. `deep` runs a full integrity check;
     /// the default quick check keeps this inside the RPC budget.
     pub fn admin_validate(&self, deep: bool) -> CoreResult<Value> {
-        let connection = self.reader();
-        let connection = connection.lock().expect("reader lock");
+        // Pooled readers can retain stale FTS5 checksums after another connection
+        // writes. Validate one fresh read-only snapshot, including the row counts.
+        let mut reader = rusqlite::Connection::open_with_flags(
+            &self.store_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let connection = reader.transaction()?;
         let check: String = connection.query_row(
             if deep {
                 "PRAGMA integrity_check"

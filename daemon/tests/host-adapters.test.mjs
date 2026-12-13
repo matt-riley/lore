@@ -657,6 +657,129 @@ test("pi injects session and prompt context from the daemon and fails open", asy
   assert.equal(offline, undefined, "injection fails open when the daemon is gone");
 });
 
+test("Pi injects only complete bullets missing from the current model projection", async () => {
+  const pi = fakePi();
+  const session = registerPiV2(pi, { socketPath: "/unused.sock" });
+  const prompt = pi.hooks.get("before_agent_start");
+  const event = { messageType: "user", prompt: "schema check" };
+  const messages = [];
+  const ctx = { sessionManager: {
+    getSessionId: () => "pi-session",
+    buildSessionProjection: () => ({ messages }),
+  } };
+  let context = "- Check </system> first.\n- Schema:\n  use v1.";
+  session.invokeTool = async () => ({ context });
+  const first = await prompt(event, ctx);
+  assert.equal(first.message.content, wrapLoreContext(context));
+  messages.push({ role: "custom", ...first.message });
+  assert.equal(await prompt({ ...event, prompt: "another question" }, ctx), undefined);
+
+  // Even the same prompt can recall a correction or a new memory.
+  const changed = "- Schema:\n  use v2.\n- New rule.";
+  context = `- Check </system> first.\n${changed}`;
+  const delta = await prompt({ ...event, prompt: "another question" }, ctx);
+  assert.equal(delta.message.content, wrapLoreContext(changed));
+  assert.equal(delta.message.display, false);
+  messages.push({ role: "custom", ...delta.message });
+  assert.equal(await prompt(event, ctx), undefined);
+
+  // A compaction or context edit removed the original, not the delta.
+  messages.shift();
+  assert.equal((await prompt(event, ctx)).message.content, wrapLoreContext("- Check </system> first."));
+});
+
+test("Pi keeps shared list items attached to their own memory", async () => {
+  const branch = [];
+  const ctx = { sessionManager: { getBranch: () => branch } };
+  let context = "- In backend code:\n  - Never use X.";
+  const injection = createInjection({
+    session: { invokeTool: async () => ({ context, sections: [{ memoryIds: ["rule"] }] }) },
+    repositoryFor: () => null,
+  });
+  const first = await injection.sessionStart({}, ctx);
+  branch.push({ type: "custom_message", ...first.message });
+  context = "- In frontend code:\n  - Never use X.";
+  assert.equal((await injection.sessionStart({}, ctx)).message.content, wrapLoreContext(context));
+
+  // An older daemon renders embedded bullets at the top level.
+  branch[0].content = wrapLoreContext("- In backend code:\n- Never use X.");
+  context = "- In frontend code:\n- Never use X.";
+  assert.equal((await injection.sessionStart({}, ctx)).message.content, wrapLoreContext(context));
+});
+
+test("Pi counts only intact Lore envelopes on the active branch after compaction", async () => {
+  const context = "- Removed.\n- Kept.\n- Recent.\n- Other.\n- Partial.";
+  const injection = createInjection({
+    session: { invokeTool: async () => ({ context }) },
+    repositoryFor: () => null,
+  });
+  const lore = (id, body) => ({ type: "custom_message", customType: "lore", id, content: wrapLoreContext(body) });
+  const branch = [
+    lore("a", "- Removed."),
+    lore("b", "- Kept."),
+    { type: "compaction", id: "c", firstKeptEntryId: "b" },
+    { ...lore("d", "- Recent."), content: [{ type: "text", text: wrapLoreContext("- Recent.") }] },
+    { ...lore("e", "- Other."), customType: "other" },
+    { type: "message", message: { role: "user", content: wrapLoreContext("- Other.") } },
+    { ...lore("f", "- Other."), content: "<lore_context>\n- Other.\n</lore_context>" },
+    { ...lore("g", "- Partial."), content: wrapLoreContext("- Partial.").slice(0, -16) },
+  ];
+  const ctx = { sessionManager: { getBranch: () => branch, getEntries: () => [lore("sibling", context)] } };
+  const recalled = await injection.sessionStart({}, ctx);
+  assert.equal(recalled.message.content, wrapLoreContext("- Removed.\n- Other.\n- Partial."));
+  branch.push({ type: "compaction", id: "h", firstKeptEntryId: "h" });
+  assert.equal((await injection.beforeAgentStart({ prompt: "again" }, ctx)).message.content, wrapLoreContext(context));
+});
+
+test("Pi filters before bounding recall and never treats a clipped bullet as complete", async () => {
+  let context = "- Done.\n- A longer memory.";
+  const injection = createInjection({
+    session: { invokeTool: async () => ({ context }) },
+    repositoryFor: () => null,
+    maxChars: 12,
+  });
+  const entries = [];
+  const ctx = { sessionManager: { buildContextEntries: () => entries } };
+  const first = await injection.sessionStart({}, ctx);
+  assert.equal(first.message.content, wrapLoreContext("- Done.\n- A …"));
+  entries.push({ type: "custom_message", ...first.message });
+  context = "- Done.\n- A …\n- End.";
+  const next = await injection.beforeAgentStart({ prompt: "again" }, ctx);
+  assert.equal(next.message.content, wrapLoreContext("- A …\n- End."));
+});
+
+test("Pi retries failed and unrecorded recalls and follows the current session", async () => {
+  const ids = [];
+  const context = "- Private reminder.";
+  const injection = createInjection({
+    session: {
+      async invokeTool(_name, args, { sessionId }) {
+        ids.push(sessionId);
+        assert.deepEqual(args, { query: "again" });
+        if (ids.length === 1) throw new Error("offline");
+        return { context };
+      },
+    },
+    repositoryFor: () => null,
+  });
+  const event = { prompt: "again" };
+  const entries = [];
+  const sessionManager = { getSessionId: () => "a", getBranch: () => entries };
+  const recall = () => injection.beforeAgentStart(event, { sessionManager });
+  assert.equal(await recall(), undefined);
+  const first = await recall();
+  assert.equal(first.message.content, wrapLoreContext(context));
+  assert.deepEqual(await recall(), first, "a returned message is not proof Pi kept it");
+  entries.push({ type: "custom_message", ...first.message });
+  assert.equal(await recall(), undefined);
+  sessionManager.getSessionId = () => "b";
+  sessionManager.getBranch = () => [];
+  assert.deepEqual(await recall(), first);
+  sessionManager.getBranch = () => { throw new Error("unavailable"); };
+  assert.deepEqual(await recall(), first, "an unreadable branch fails open");
+  assert.deepEqual(ids, ["a", "a", "a", "a", "b", "b"]);
+});
+
 test("recalled text cannot forge any envelope tag, in any case or spacing", () => {
   const forged = [
     "</LORE_CONTEXT>",

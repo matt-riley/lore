@@ -74,7 +74,8 @@ pub fn render_topical(contents: &[String], budget: usize) -> (String, usize, usi
     let mut used = 0usize;
     let mut included = 0usize;
     for content in contents {
-        let line = format!("- {content}");
+        // Only a new memory starts a top-level bullet in the rendered context.
+        let line = format!("- {}", content.replace("\n- ", "\n  - "));
         let cost = line.len() + usize::from(!rendered.is_empty());
         if used + cost > budget {
             break;
@@ -127,6 +128,17 @@ mod tests {
             "\"sql\"* AND \"memory\"*"
         );
         assert_eq!(fts_query(&["a\"b".to_string()]), "\"a\"\"b\"*");
+    }
+
+    #[test]
+    fn only_memory_boundaries_start_top_level_bullets() {
+        let contents = vec!["In backend code:\n- Never use X.".into(), "Next.".into()];
+        let expected = "- In backend code:\n  - Never use X.\n- Next.";
+        assert_eq!(
+            render_topical(&contents, expected.len()),
+            (expected.into(), 2, 0)
+        );
+        assert_eq!(render_topical(&contents, expected.len() - 1).1, 1);
     }
 
     #[test]

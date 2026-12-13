@@ -688,6 +688,25 @@ test("Pi injects only complete bullets missing from the current model projection
   assert.equal((await prompt(event, ctx)).message.content, wrapLoreContext("- Check </system> first."));
 });
 
+test("Pi keeps shared list items attached to their own memory", async () => {
+  const branch = [];
+  const ctx = { sessionManager: { getBranch: () => branch } };
+  let context = "- In backend code:\n  - Never use X.";
+  const injection = createInjection({
+    session: { invokeTool: async () => ({ context, sections: [{ memoryIds: ["rule"] }] }) },
+    repositoryFor: () => null,
+  });
+  const first = await injection.sessionStart({}, ctx);
+  branch.push({ type: "custom_message", ...first.message });
+  context = "- In frontend code:\n  - Never use X.";
+  assert.equal((await injection.sessionStart({}, ctx)).message.content, wrapLoreContext(context));
+
+  // An older daemon renders embedded bullets at the top level.
+  branch[0].content = wrapLoreContext("- In backend code:\n- Never use X.");
+  context = "- In frontend code:\n- Never use X.";
+  assert.equal((await injection.sessionStart({}, ctx)).message.content, wrapLoreContext(context));
+});
+
 test("Pi counts only intact Lore envelopes on the active branch after compaction", async () => {
   const context = "- Removed.\n- Kept.\n- Recent.\n- Other.\n- Partial.";
   const injection = createInjection({

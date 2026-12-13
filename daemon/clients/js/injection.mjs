@@ -91,7 +91,13 @@ function visibleCustomMessages(manager) {
 // an ID or a prefix, and never remember a result Pi did not actually retain.
 const BULLET_BREAK = /\n(?=- )/u;
 
-function withoutVisibleBullets(text, manager) {
+function withoutVisibleBullets(text, manager, sections) {
+  const bullets = text.split(BULLET_BREAK);
+  // Older daemons can render an embedded list as extra memory rows.
+  if (Array.isArray(sections)) {
+    const count = sections.reduce((n, section) => n + (section?.memoryIds?.length ?? 0), 0);
+    if (count !== bullets.length) return text;
+  }
   const visible = new Set();
   try {
     for (const message of visibleCustomMessages(manager)) {
@@ -101,9 +107,9 @@ function withoutVisibleBullets(text, manager) {
       for (const part of parts) {
         if (typeof part !== "string" || !part.startsWith(CONTEXT_START) || !part.endsWith(CONTEXT_END)) continue;
         const body = part.slice(CONTEXT_START.length, -CONTEXT_END.length);
-        const bullets = body.split(BULLET_BREAK);
-        if (body.endsWith("…")) bullets.pop(); // May be the adapter's clipped tail.
-        for (const bullet of bullets) {
+        const prior = body.split(BULLET_BREAK);
+        if (body.endsWith("…")) prior.pop(); // May be the adapter's clipped tail.
+        for (const bullet of prior) {
           if (bullet.startsWith("- ")) visible.add(bullet);
         }
       }
@@ -111,7 +117,7 @@ function withoutVisibleBullets(text, manager) {
   } catch {
     return text;
   }
-  return text.split(BULLET_BREAK)
+  return bullets
     .filter((bullet) => !visible.has(neutralizeContextMarkup(bullet)))
     .join("\n");
 }
@@ -174,7 +180,7 @@ export function createInjection({
       return { reached: false, message: undefined };
     }
     let text = String(result?.context ?? "").trim();
-    if (text && ctx?.sessionManager) text = withoutVisibleBullets(text, ctx.sessionManager);
+    if (text && ctx?.sessionManager) text = withoutVisibleBullets(text, ctx.sessionManager, result.sections);
     if (text.length < minChars) return { reached: true, message: undefined };
     const bounded = text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
     const content = wrapLoreContext(bounded);

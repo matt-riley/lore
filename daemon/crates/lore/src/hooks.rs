@@ -45,7 +45,12 @@ pub fn is_session_start(event: &str) -> bool {
 
 /// Recall sections that hold standing guidance. They are injected once at
 /// session start; repeating them on every prompt only spends tokens.
-const STANDING_SECTIONS: &[&str] = &["directives", "identity", "preferences"];
+const STANDING_SECTIONS: &[&str] = &[
+    "directives",
+    "identity",
+    "preferences",
+    "recurring_mistakes",
+];
 
 /// The context a prompt-time hook should inject. Standing sections are
 /// dropped when the daemon reports sections, so each prompt carries only what
@@ -423,9 +428,10 @@ mod tests {
     #[test]
     fn prompt_context_drops_standing_sections_and_keeps_topical_ones() {
         let body = json!({"result": {
-            "context": "- Always use UTC.\n- Relevant note.",
+            "context": "- Always use UTC.\n- Check migrations.\n- Relevant note.",
             "sections": [
                 {"id": "directives", "text": "- Always use UTC.", "memoryIds": ["a"], "omitted": 0},
+                {"id": "recurring_mistakes", "text": "- Check migrations.", "memoryIds": ["c"], "omitted": 0},
                 {"id": "topical", "text": "- Relevant note.", "memoryIds": ["b"], "omitted": 0}
             ]
         }});

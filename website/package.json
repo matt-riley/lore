@@ -14,8 +14,8 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/newsreader": "5.3.0",
-    "@fontsource/dm-sans": "5.3.0",
+    "@fontsource-variable/newsreader": "5.3.1",
+    "@fontsource/dm-sans": "5.3.1",
     "astro": "7.4.14",
     "three": "0.187.0"
   },

@@ -20,6 +20,15 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) co
 - Add Pi transport, adapter, worker, and archive regression coverage; expand lint and the Node/Linux/macOS CI matrix.
 - Clarify that schema validation checks committed defaults, not the user's configuration file.
 
+## [1.1.7](https://github.com/matt-riley/lore/compare/lore-v1.1.6...lore-v1.1.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **deps:** bump Node to 26.15.1 (CVE-2026-143945) ([#312](https://github.com/matt-riley/lore/issues/312)) ([95b548a](https://github.com/matt-riley/lore/commit/95b548a193b7096ef5f03d13276d2741df10643f))
+* **deps:** override css-what to &gt;=8.1.0 ([#309](https://github.com/matt-riley/lore/issues/309)) ([f3427c8](https://github.com/matt-riley/lore/commit/f3427c80c052910d44059b17d1c458d34b36a20f))
+* **deps:** override domutils to &gt;=4.1.0 ([#311](https://github.com/matt-riley/lore/issues/311)) ([3877931](https://github.com/matt-riley/lore/commit/3877931de807ebcaa960fce75c7f423e14005506))
+
 ## [1.1.6](https://github.com/matt-riley/lore/compare/lore-v1.1.5...lore-v1.1.6) (2026-12-16)
 
 

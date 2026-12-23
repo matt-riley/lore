@@ -4,3 +4,4 @@ allowBuilds:
   workerd: true
 overrides:
   sharp: 0.35.6
+  css-what: ">=8.1.0"

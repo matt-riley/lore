@@ -35,5 +35,6 @@ jobs:
       release-created: ${{ needs.release.outputs.release_created }}
       tag: ${{ needs.release.outputs.tag_name }}
       workflow: daemon-artifacts.yml
-    secrets:
-      release-token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+    # Do not pass RELEASE_PLEASE_TOKEN. The shared dispatch skips itself when
+    # that secret is present, assuming the release token already starts later
+    # workflows. This repo always creates the release with GITHUB_TOKEN.

@@ -23,3 +23,17 @@ jobs:
       # Let a merged release finish before processing the next push.
     secrets:
       token: ${{ secrets.GITHUB_TOKEN }}
+
+  dispatch-daemon-artifacts:
+    needs: release
+    if: ${{ needs.release.outputs.release_created == 'true' }}
+    permissions:
+      contents: read
+      actions: write
+    uses: matt-riley/matt-riley-ci/.github/workflows/release-please-dispatch.yml@480e0209d39349b304772856be911b9479237c9f # v4.3.0
+    with:
+      release-created: ${{ needs.release.outputs.release_created }}
+      tag: ${{ needs.release.outputs.tag_name }}
+      workflow: daemon-artifacts.yml
+    secrets:
+      release-token: ${{ secrets.RELEASE_PLEASE_TOKEN }}

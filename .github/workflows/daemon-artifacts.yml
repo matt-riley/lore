@@ -136,10 +136,14 @@ jobs:
           done
 
       - name: Attach artifacts to the release
-        if: github.event_name == 'release'
+        # release-please publishes with GITHUB_TOKEN, which does not start this
+        # workflow. The release workflow dispatches it at the new tag instead.
+        # A manual dispatch from a branch still builds without uploading.
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')
         working-directory: .
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           set -eo pipefail
           shopt -s nullglob
@@ -154,4 +158,4 @@ jobs:
             echo "no release assets were produced" >&2
             exit 1
           fi
-          gh release upload "${{ github.event.release.tag_name }}" "${assets[@]}" --clobber
+          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber

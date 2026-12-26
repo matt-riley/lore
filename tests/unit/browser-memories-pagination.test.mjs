@@ -249,3 +249,34 @@ test("a failed refresh leaves the drill-down alone", async () => {
   assert.match(elements.get("view-overview").innerHTML, /database is locked/);
   assert.equal(elements.get("view-drilldown").innerHTML, "open record");
 });
+
+test("a slow failed drill-down does not replace the record opened after it", async () => {
+  const { elements, document, history } = createBrowserTestEnvironment({ elementIds: MEMORY_ELEMENT_IDS });
+  const app = createMemoryFetch();
+  const window = makeWindow();
+  let failFirst;
+  const fetchImpl = async (requestPath) => {
+    if (requestPath.startsWith("/api/drilldown?") && requestPath.includes("id=first")) {
+      await new Promise((resolve) => { failFirst = resolve; });
+      return errorResponse(500, "database is locked");
+    }
+    if (requestPath.startsWith("/api/drilldown?")) return response({ data: { entityType: "memory" } });
+    return app.fetchImpl(requestPath);
+  };
+  await runApp(document, window, fetchImpl, history);
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const open = async (id) => {
+    window.location.hash = `#drilldown?entity=memory&id=${id}`;
+    window.listeners.get("hashchange")();
+    await settle();
+  };
+
+  await open("first");
+  await open("second");
+  elements.get("view-drilldown").innerHTML = "second record";
+  const status = elements.get("status-pill").textContent;
+  failFirst();
+  await settle();
+  assert.equal(elements.get("view-drilldown").innerHTML, "second record");
+  assert.equal(elements.get("status-pill").textContent, status);
+});

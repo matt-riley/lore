@@ -1310,7 +1310,15 @@ function activateTab(tabName) {
 async function loadDrilldown(entity, id, { activate = true } = {}) {
   drilldownRequest += 1;
   const request = drilldownRequest;
-  const response = await fetchJson(`/api/drilldown?${new URLSearchParams({ entity, id }).toString()}`);
+  let response;
+  try {
+    response = await fetchJson(`/api/drilldown?${new URLSearchParams({ entity, id }).toString()}`);
+  } catch (error) {
+    if (request !== drilldownRequest) {
+      return;
+    }
+    throw error;
+  }
   if (request !== drilldownRequest) {
     return;
   }

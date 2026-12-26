@@ -1386,9 +1386,13 @@ fn invocation_key(operation: &str) -> String {
     format!("{operation}-{}", uuid::Uuid::new_v4())
 }
 
-/// Whether the daemon refused the write outright, so nothing was committed. An
-/// earlier attempt with an unknown outcome proves nothing either way.
+/// Whether the daemon refused the write outright, so nothing was committed. A
+/// server fault may follow a commit, and an earlier attempt with an unknown
+/// outcome proves nothing either way.
 fn refused_outright(outcome: &lore::StatusOutcome) -> bool {
+    if !(400..500).contains(&outcome.status_code) {
+        return false;
+    }
     let error = serde_json::from_str::<Value>(&outcome.body).unwrap_or_default();
     error["error"]["retryable"] == false
         && error["error"]["reason"] != "IDEMPOTENCY_OUTCOME_UNKNOWN"

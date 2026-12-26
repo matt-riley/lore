@@ -594,6 +594,39 @@ fn a_refused_write_leaves_nothing_to_retry() {
 }
 
 #[test]
+fn a_write_that_failed_inside_the_daemon_stays_retryable() {
+    let failed = serde_json::json!({
+        "ok": false,
+        "requestId": "r",
+        "storeId": "store-abc",
+        "error": { "code": "INTERNAL", "reason": "OPERATION_PANICKED", "retryable": false }
+    })
+    .to_string();
+    let (socket, dir, handle) = fake_daemon_with_status(vec![(200, status_body()), (500, failed)]);
+    let home = dir.path().join("data");
+    let args = [
+        "--socket",
+        socket.to_str().expect("utf8"),
+        "--data-dir",
+        home.to_str().expect("utf8"),
+    ];
+    let (code, _, _) = run_cli(
+        &[&args[..], &["tool", "lore_retain"]].concat(),
+        Some(r#"{"idempotencyKey":"failed-1","type":"note","content":"Keep me."}"#),
+    );
+    assert_ne!(code, 0);
+    handle.join().expect("fake daemon");
+    let (code, stdout, stderr) = run_cli(
+        &[&args[..], &["retries", "list", "--output", "json"]].concat(),
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let entries: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(entries[0]["key"], "failed-1", "{entries}");
+    assert_ne!(entries[0]["resolved"], true, "{entries}");
+}
+
+#[test]
 fn analyze_refuses_input_that_is_not_an_object() {
     let (code, _, stderr) = run_cli(
         &[

@@ -986,6 +986,7 @@ test("a definitive daemon rejection resolves its journal entry; a retryable one 
       const error = new Error(reply.message);
       error.reason = reply.reason;
       error.retryable = reply.retryable;
+      error.statusCode = reply.statusCode;
       throw error;
     },
   };
@@ -993,6 +994,19 @@ test("a definitive daemon rejection resolves its journal entry; a retryable one 
   reply = { reason: "PREVIEW_STALE", message: "PREVIEW_STALE: preview again", retryable: false };
   await assert.rejects(() => session.invokeTool("lore_retain", { content: "Rejected." }, { sessionId: "s" }), /PREVIEW_STALE/);
   assert.deepEqual(session.retries(), [], "a rejected write leaves no pending retry");
+
+  for (const unknown of [
+    { reason: "OPERATION_PANICKED", message: "OPERATION_PANICKED", retryable: false, statusCode: 500 },
+    { reason: "IDEMPOTENCY_OUTCOME_UNKNOWN", message: "IDEMPOTENCY_OUTCOME_UNKNOWN", retryable: false, statusCode: 409 },
+  ]) {
+    reply = unknown;
+    await assert.rejects(() => session.invokeTool("lore_retain", { content: unknown.reason }, { sessionId: "s" }));
+    const [kept] = session.retries();
+    assert.ok(kept, `${unknown.reason} may have committed`);
+    await assert.rejects(() => session.retryUncertain(kept.key));
+    assert.equal(session.retries().length, 1, "a retry with an unknown outcome keeps it too");
+    session.discardRetry(kept.key);
+  }
 
   reply = { reason: "REQUEST_DEADLINE", message: "REQUEST_DEADLINE: slow", retryable: true };
   await assert.rejects(() => session.invokeTool("lore_retain", { content: "Ambiguous." }, { sessionId: "s" }), /REQUEST_DEADLINE/);

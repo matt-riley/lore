@@ -1590,6 +1590,8 @@ fn a_correction_meets_the_same_limits_as_a_new_memory() {
         (Some("  "), None, None, "INVALID_CONTENT"),
         (None, Some(""), None, "INVALID_TYPE"),
         (None, None, Some("planet"), "INVALID_SCOPE"),
+        // The memory is global, so a repository needs a scope to go with it.
+        (Some("New wording."), None, None, "INVALID_SCOPE"),
     ] {
         let error = store
             .correct_preview(&id, content, kind, scope, Some("github.com/a/b"), None)
@@ -1749,6 +1751,15 @@ fn a_repair_restores_tags_and_records_every_item() {
         .run_status(applied["runId"].as_str().expect("run"), None, 10)
         .expect("status");
     assert_eq!(run["items"].as_array().map(Vec::len), Some(2), "{run}");
+    // Admin requests carry the cursor as a string, so it is returned as one.
+    let run_id = applied["runId"].as_str().expect("run");
+    let first = store.run_status(run_id, None, 1).expect("first page");
+    let cursor = first["nextCursor"].as_str().expect("string cursor");
+    let last = store
+        .run_status(run_id, cursor.parse().ok(), 1)
+        .expect("last page");
+    assert_eq!(last["items"][0], run["items"][1]);
+    assert!(last["nextCursor"].is_null(), "{last}");
     let context = store
         .recall(&recall("zanzibar"), 5, 4_096, 3_000, None)
         .expect("recall")

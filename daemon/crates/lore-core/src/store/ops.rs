@@ -262,7 +262,7 @@ impl Store {
         let mut items: Vec<Value> = rows.collect::<Result<_, _>>()?;
         let next_cursor = if items.len() > limit as usize {
             items.truncate(limit as usize);
-            items.last().and_then(|item| item["index"].as_i64())
+            items.last().map(|item| item["index"].to_string())
         } else {
             None
         };
@@ -1800,6 +1800,12 @@ fn correct_preview_on(
         return Err(CoreError::invalid(
             "ADMIN_ARGUMENT_INVALID",
             "repository-scoped corrections need a repository",
+        ));
+    }
+    if proposed_scope == "global" && proposed_repository.is_some() {
+        return Err(CoreError::invalid(
+            "INVALID_SCOPE",
+            "global scope requires a null repository",
         ));
     }
     let proposed_content = content.unwrap_or(&current.content).to_string();

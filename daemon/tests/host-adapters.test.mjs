@@ -1235,3 +1235,29 @@ test("a journal wait survives a sibling that keeps updating the journal", async 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a daemon that dies mid-reply fails the request instead of hanging it", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lore-cut-"));
+  const socketPath = path.join(dir, "s.sock");
+  const server = createNetServer((connection) => {
+    connection.on("error", () => {});
+    connection.once("data", () => {
+      connection.write('HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{"ok"', () => connection.destroy());
+    });
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  let timer;
+  try {
+    const hung = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("request never settled")), 3000);
+    });
+    await assert.rejects(
+      Promise.race([request(socketPath, "/v2/status", {}, { timeoutMs: 1000 }), hung]),
+      (error) => isRetryableTransportError(error),
+    );
+  } finally {
+    clearTimeout(timer);
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

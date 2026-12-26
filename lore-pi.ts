@@ -551,7 +551,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("lore", {
     description: LORE_SLASH_DESCRIPTION,
     handler: async (args, ctx) => {
-      const rt = await ensureRuntime(ctx as never);
+      const rt = await ensureRuntime(ctx as never, { retryNow: true });
       if (!rt) {
         return;
       }

@@ -126,7 +126,12 @@ pub async fn run(socket: &Path, port: u16, open: bool) -> Result<(), String> {
     loop {
         let (stream, remote) = match listener.accept().await {
             Ok(value) => value,
-            Err(_) => continue,
+            Err(_) => {
+                // Running out of file descriptors fails at once, every time: pause
+                // instead of spinning until some are released.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
         };
         if !remote.ip().is_loopback() {
             continue;

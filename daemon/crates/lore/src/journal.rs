@@ -164,7 +164,18 @@ impl Journal {
 
     /// Mark a key resolved and drop its payload.
     pub fn resolve(&mut self, key: &str) -> Result<bool, String> {
+        self.settle(key, None)
+    }
+
+    /// Close an entry the daemon refused outright: nothing was committed, so
+    /// there is nothing to retry.
+    pub fn discard(&mut self, key: &str) -> Result<bool, String> {
+        self.settle(key, Some("discarded"))
+    }
+
+    fn settle(&mut self, key: &str, outcome: Option<&str>) -> Result<bool, String> {
         let key = key.to_string();
+        let outcome = outcome.map(str::to_string);
         self.update(move |file| {
             let Some(entry) = file.entries.get_mut(&key) else {
                 return Ok(false);
@@ -172,6 +183,7 @@ impl Journal {
             entry.resolved = true;
             entry.params = None;
             entry.resolved_at = Some(lore_core::now_ms());
+            entry.outcome = outcome;
             Ok(true)
         })
     }

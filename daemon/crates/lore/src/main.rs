@@ -387,11 +387,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let now_ms = now_ms();
     match &cli.command {
         Command::Browser { port, open } => {
-            let socket = lore_core::config::resolve_socket_path(
-                cli.config.as_deref(),
-                cli.socket.as_deref(),
-            )
-            .map_err(core_message)?;
+            let socket = cli_socket(&cli)?;
             return browser::run(&socket, *port, *open).await;
         }
         Command::Capabilities { output } => {
@@ -457,11 +453,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Command::Hook { client, event } => {
-            let socket = lore_core::config::resolve_socket_path(
-                cli.config.as_deref(),
-                cli.socket.as_deref(),
-            )
-            .map_err(core_message)?;
+            let socket = cli_socket(&cli)?;
             let (response, diagnostic) = match read_stdin_hook() {
                 Ok(payload) => hooks::run(client, event, &socket, payload).await,
                 Err(error) => (
@@ -535,13 +527,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 output,
             } = &action
             {
-                let socket = cli
-                    .socket
-                    .clone()
-                    .or_else(|| {
-                        resolve_socket(cli.config.as_deref(), None, cli.data_dir.as_deref())
-                    })
-                    .ok_or_else(|| "provide --config or --socket".to_string())?;
+                let socket = cli_socket(&cli)?;
                 let expected = resolve_store_id(&socket).await?;
                 let mut meta = audit_meta();
                 meta.expected_store_id = Some(expected);
@@ -552,6 +538,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     serde_json::json!({
                         "source": source.display().to_string(),
                         "action": if *apply && !*dry_run { "apply" } else { "preview" },
+                        "idempotencyKey": invocation_key("migration-unscoped"),
                     }),
                 )
                 .await
@@ -751,12 +738,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 serde_json::from_str(&input)
                     .map_err(|error| format!("stdin must be a JSON object: {error}"))?
             };
-            params["kind"] = Value::String(kind.clone());
-            let socket = cli
-                .socket
-                .clone()
-                .or_else(|| resolve_socket(cli.config.as_deref(), None, cli.data_dir.as_deref()))
-                .ok_or_else(|| "provide --config or --socket".to_string())?;
+            let Some(fields) = params.as_object_mut() else {
+                return Err("stdin must be a JSON object".to_string());
+            };
+            fields.insert("kind".to_string(), Value::String(kind.clone()));
+            let socket = cli_socket(&cli)?;
             let expected = resolve_store_id(&socket).await?;
             let mut meta = audit_meta();
             meta.expected_store_id = Some(expected);
@@ -803,11 +789,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             rollback,
             output,
         } => {
-            let socket = cli
-                .socket
-                .clone()
-                .or_else(|| resolve_socket(cli.config.as_deref(), None, cli.data_dir.as_deref()))
-                .ok_or_else(|| "provide --config or --socket".to_string())?;
+            let socket = cli_socket(&cli)?;
             if let Some(run_id) = rollback {
                 // Rollback is a write: journal it like every other mutation.
                 let (row, route) = registry::route_for("lore_maintenance")?;
@@ -825,7 +807,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     "action": "run",
                     "task": task,
                     "dryRun": !*apply || *dry_run,
-                    "idempotencyKey": format!("maintenance-run-{task}-{}", if *apply { "apply" } else { "dry" }),
+                    "idempotencyKey": invocation_key("maintenance-run"),
                 });
                 dispatch_tool(&cli, &socket, row, route, params, true, output).await?;
                 return Ok(());
@@ -883,26 +865,30 @@ async fn run(cli: Cli) -> Result<(), String> {
             let (params, output, verb) = match action {
                 AuditCommand::Report { output } => (json!({}), output.clone(), "report"),
                 AuditCommand::Apply { run, output } => (
-                    json!({ "action": "apply", "runId": run }),
+                    json!({
+                        "action": "apply",
+                        "runId": run,
+                        "idempotencyKey": invocation_key("audit-apply"),
+                    }),
                     output.clone(),
                     "apply",
                 ),
                 AuditCommand::Rollback { run, output } => (
-                    json!({ "action": "rollback", "runId": run }),
+                    json!({
+                        "action": "rollback",
+                        "runId": run,
+                        "idempotencyKey": invocation_key("audit-rollback"),
+                    }),
                     output.clone(),
                     "rollback",
                 ),
             };
-            let socket = resolve_socket(
-                cli.config.as_deref(),
-                cli.socket.clone(),
-                cli.data_dir.as_deref(),
-            )
-            .ok_or_else(|| "provide --config or --socket".to_string())?;
-            let outcome =
-                lore::request(&socket, "/v2/admin/audit/extractions", audit_meta(), params)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let socket = cli_socket(&cli)?;
+            let mut meta = audit_meta();
+            meta.expected_store_id = Some(resolve_store_id(&socket).await?);
+            let outcome = lore::request(&socket, "/v2/admin/audit/extractions", meta, params)
+                .await
+                .map_err(|error| error.to_string())?;
             if !outcome.is_success() {
                 return Err(outcome.body);
             }
@@ -1034,9 +1020,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         _ => {}
     }
 
-    let socket =
-        lore_core::config::resolve_socket_path(cli.config.as_deref(), cli.socket.as_deref())
-            .map_err(core_message)?;
+    let socket = cli_socket(&cli)?;
     match &cli.command {
         Command::Service { .. }
         | Command::Mode { .. }
@@ -1141,10 +1125,12 @@ async fn dispatch_tool(
         None
     };
     let outcome = request(socket, route, &params, expected.as_deref()).await?;
-    if outcome.is_success()
-        && let Some((journal, key)) = journal.as_mut()
-    {
-        let _ = journal.resolve(key);
+    if let Some((journal, key)) = journal.as_mut() {
+        if outcome.is_success() {
+            let _ = journal.resolve(key);
+        } else if refused_outright(&outcome) {
+            let _ = journal.discard(key);
+        }
     }
     print_tool_output(&outcome, &row.name, output)
 }
@@ -1379,6 +1365,33 @@ fn resolve_home(home: Option<&Path>) -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "cannot resolve home directory (pass --home)".to_string())
+}
+
+/// The socket every daemon command uses: `--socket`, else the config file's, else
+/// the one derived from `--data-dir` or the configured data directory.
+fn cli_socket(cli: &Cli) -> Result<PathBuf, String> {
+    match cli.socket.as_deref() {
+        Some(socket) => lore_core::config::resolve_socket_path(cli.config.as_deref(), Some(socket)),
+        None => lore_core::config::resolve_socket_path_with_data_dir(
+            cli.config.as_deref(),
+            cli.data_dir.as_deref(),
+        ),
+    }
+    .map_err(core_message)
+}
+
+/// A key for one invocation of a command. Receipts never expire, so a key built
+/// from the arguments alone would replay the first run's result for ever.
+fn invocation_key(operation: &str) -> String {
+    format!("{operation}-{}", uuid::Uuid::new_v4())
+}
+
+/// Whether the daemon refused the write outright, so nothing was committed. An
+/// earlier attempt with an unknown outcome proves nothing either way.
+fn refused_outright(outcome: &lore::StatusOutcome) -> bool {
+    let error = serde_json::from_str::<Value>(&outcome.body).unwrap_or_default();
+    error["error"]["retryable"] == false
+        && error["error"]["reason"] != "IDEMPOTENCY_OUTCOME_UNKNOWN"
 }
 
 fn resolve_socket(

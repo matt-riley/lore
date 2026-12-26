@@ -96,8 +96,9 @@ function computeLatencyTrend(rows) {
   }
 
   const windowSize = Math.max(1, Math.min(10, Math.floor(latencies.length / 2) || 1));
-  const recent = latencies.slice(-windowSize);
-  const previous = latencies.slice(-(windowSize * 2), -windowSize);
+  // Trace samples are listed newest first.
+  const recent = latencies.slice(0, windowSize);
+  const previous = latencies.slice(windowSize, windowSize * 2);
   const average = (values) => Math.round(values.reduce((sum, item) => sum + item, 0) / values.length);
   const recentAverageMs = average(recent);
   const previousAverageMs = previous.length > 0 ? average(previous) : 0;
@@ -1203,6 +1204,7 @@ function queryOverview({ db, repository, traceLimit = 40, maintenanceLimit = 10 
     FROM semantic_memory
     WHERE type = 'workstream_overlay'
       AND superseded_by IS NULL
+      AND CASE WHEN json_valid(metadata_json) THEN COALESCE(json_extract(metadata_json, '$.status'), 'active') ELSE 'active' END != 'done'
     ORDER BY updated_at DESC
     LIMIT 20
   `).all();

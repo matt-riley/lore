@@ -284,6 +284,43 @@ describe("reliability dashboard renderers", () => {
     }
   });
 
+  test("overview compares the newest latencies with the older ones and keeps open workstreams", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "lore-browser-trend-fixture-"));
+    const db = new LoreDb(buildFixtureConfig(home, { enabled: true }));
+    db.initialize();
+    [10, 10, 100, 100].forEach((latencyMs, index) => db.insertRetrievalTraceSample({
+      id: `trace-trend-${index}`,
+      repository: "owner/repo",
+      scopeType: "repo",
+      hook: "test",
+      route: "lexical",
+      routeReason: "primary",
+      latencyMs,
+      trace: {},
+      recordedAt: `2026-09-07T08:0${index}:00.000Z`,
+    }));
+    const insert = db.db.prepare(`INSERT INTO semantic_memory (id, type, content, scope, repository, metadata_json, created_at, updated_at)
+      VALUES (?, 'workstream_overlay', ?, 'repo', 'owner/repo', ?, ?, ?)`);
+    insert.run("open", "Open work", JSON.stringify({ status: "active" }), "2026-09-01T00:00:00.000Z", "2026-09-01T00:00:00.000Z");
+    for (let index = 0; index < 20; index += 1) {
+      insert.run(`done-${index}`, "Finished work", JSON.stringify({ status: "done" }), "2026-09-02T00:00:00.000Z", "2026-09-02T00:00:00.000Z");
+    }
+    const { server } = startLoreBrowserServer({ db, host: "127.0.0.1", port: 0, repository: "owner/repo" });
+    await new Promise((resolve) => server.once("listening", resolve));
+    try {
+      const { data } = await (await fetch(`http://127.0.0.1:${server.address().port}/api/overview`)).json();
+      const trend = data.latencyTrend ?? data.performance?.latencyTrend;
+      assert.equal(trend.trend, "rising");
+      assert.equal(trend.recentAverageMs, 100);
+      assert.equal(trend.previousAverageMs, 10);
+      assert.deepEqual(data.activeWorkstreams.map((row) => row.id), ["open"]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      db.close();
+    }
+  });
+
   test("overview disables embedding coverage when the model is missing", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "lore-browser-invalid-embedding-fixture-"));
     const config = buildFixtureConfig(home, {

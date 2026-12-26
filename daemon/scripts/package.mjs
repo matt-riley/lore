@@ -276,11 +276,12 @@ function build(options) {
   const archiveHash = sha256(archive);
   writeFileSync(`${archive}.sha256`, `${archiveHash}  ${path.basename(archive)}\n`);
   const checksums = path.join(dist, "checksums.txt");
-  const existing = existsSync(checksums) ? readFileSync(checksums, "utf8") : "";
-  const line = `${archiveHash}  ${path.basename(archive)}`;
-  if (!existing.split("\n").includes(line)) {
-    writeFileSync(checksums, `${existing}${existing.endsWith("\n") || existing === "" ? "" : "\n"}${line}\n`);
-  }
+  // A rebuilt archive replaces its old line: two hashes for one file name
+  // would make `shasum -c` fail for whoever checks the good archive.
+  const others = (existsSync(checksums) ? readFileSync(checksums, "utf8") : "")
+    .split("\n")
+    .filter((line) => line && !line.endsWith(`  ${path.basename(archive)}`));
+  writeFileSync(checksums, `${[...others, `${archiveHash}  ${path.basename(archive)}`].join("\n")}\n`);
   if (notarizeRequested) {
     notarization = notarizeStage(stage, dist, version, target);
     signature = "signed-notarized";

@@ -67,6 +67,22 @@ test("packaging builds an archive with manifest, checksums and an SBOM", (t) => 
   assert.ok(verified.files > 5, "manifest covers binaries, clients and metadata");
 });
 
+test("repackaging replaces the archive's line in checksums.txt", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lore-package-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binaries = fakeBinaries(path.join(dir, "bin"));
+  const dist = path.join(dir, "dist");
+  const pack = (target) => JSON.parse(run(["--skip-build", "--binary-dir", binaries, "--dist", dist, "--target", target]));
+  const other = pack("other-target");
+  pack("test-target");
+  writeFileSync(path.join(binaries, "lore"), "#!/bin/sh\necho rebuilt\n");
+  const rebuilt = pack("test-target");
+  assert.deepEqual(readFileSync(path.join(dist, "checksums.txt"), "utf8").trim().split("\n"), [
+    `${other.sha256}  ${path.basename(other.archive)}`,
+    `${rebuilt.sha256}  ${path.basename(rebuilt.archive)}`,
+  ]);
+});
+
 test("packaging rejects a tampered archive", (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), "lore-package-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

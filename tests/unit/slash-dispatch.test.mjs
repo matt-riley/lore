@@ -20,6 +20,12 @@ beforeEach(() => {
 });
 
 describe("parseLoreArgv", () => {
+  test("an apostrophe inside a word is text, while quotes still group words", () => {
+    assert.deepEqual(parseLoreArgv("recall what's the user's plan"), parseLoreArgv(["recall", "what's", "the", "user's", "plan"]));
+    assert.deepEqual(parseLoreArgv("recall 'two words'"), parseLoreArgv(["recall", "two words"]));
+    assert.deepEqual(parseLoreArgv('recall "it\'s two"'), parseLoreArgv(["recall", "it's two"]));
+  });
+
   test("maps forget <id> to lore_forget", () => {
     assert.deepEqual(parseLoreArgv("forget abc"), {
       name: "lore_forget",

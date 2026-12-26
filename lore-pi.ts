@@ -69,6 +69,10 @@ type ServerClient = ReturnType<typeof createPiServerClient>;
 
 let runtime: LoreRuntime | null = null;
 let initAttempted = false;
+// A failed start may be transient, so later hooks try again, but not on every
+// tool call: each attempt can block for the length of the start-up timeout.
+const START_RETRY_DELAY_MS = 30_000;
+let retryStartAfter = 0;
 let notifiedReady = false;
 let server: ServerClient | null = null;
 let initialization: Promise<LoreRuntime | null> | null = null;
@@ -153,7 +157,7 @@ async function stopServer(): Promise<void> {
 async function ensureRuntime(ctx: {
   ui?: { notify: (t: string, m?: string, l?: string) => void };
   sessionManager: { getSessionId(): string | null };
-}): Promise<LoreRuntime | null> {
+}, { retryNow = false }: { retryNow?: boolean } = {}): Promise<LoreRuntime | null> {
   if (runtime && server?.isAlive()) {
     return runtime;
   }
@@ -168,6 +172,9 @@ async function ensureRuntime(ctx: {
   }
   if (initAttempted) {
     return runtime;
+  }
+  if (!retryNow && Date.now() < retryStartAfter) {
+    return null;
   }
   initAttempted = true;
   initialization = (async () => {
@@ -192,6 +199,7 @@ async function ensureRuntime(ctx: {
       // Ping to confirm the server initialized before returning.
       await client.start();
       runtime = { config };
+      retryStartAfter = 0;
       return runtime;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -200,6 +208,7 @@ async function ensureRuntime(ctx: {
       await stopServer();
       // Permit a later hook to recover from a transient startup failure.
       initAttempted = false;
+      retryStartAfter = Date.now() + START_RETRY_DELAY_MS;
       return null;
     }
   })();
@@ -471,6 +480,7 @@ export default function (pi: ExtensionAPI) {
     await stopServer();
     runtime = null;
     initAttempted = false;
+    retryStartAfter = 0;
     recallCache = null;
     memoryVersion = 0;
   });
@@ -490,7 +500,8 @@ export default function (pi: ExtensionAPI) {
     cwd: string;
     sessionManager: { getSessionId(): string | null };
   }) {
-    const rt = await ensureRuntime(ctx as never);
+    // The model or user asked for Lore, so do not wait for the retry delay.
+    const rt = await ensureRuntime(ctx as never, { retryNow: true });
     if (!rt) {
       return loreUnavailableResult();
     }

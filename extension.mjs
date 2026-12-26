@@ -174,13 +174,7 @@ function buildDbWatermark(db) {
   if (!db) {
     return "none";
   }
-  const stats = db.getStats();
-  return [
-    stats.semanticCount ?? 0,
-    stats.episodeCount ?? 0,
-    stats.daySummaryCount ?? 0,
-    stats.improvementCount ?? 0,
-  ].join("/");
+  return db.getContentWatermark();
 }
 
 function buildLatencyTrend(values) {

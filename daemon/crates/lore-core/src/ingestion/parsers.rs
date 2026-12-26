@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::SourceRecord;
 
-/// Parser version stored with each source. Bump a client's version when its
-/// normalized output changes: a source captured under another version is
-/// re-parsed from the start as a new generation.
+/// Parser version stored with each source: the oldest that read any of its
+/// current generation. Bump a client's version when its normalized output
+/// changes. New evidence uses the new parser; records already captured stay as
+/// they are, because history is never rewritten without an approved run.
 pub fn parser_version(client: &str) -> &'static str {
     match client {
         // 2: non-text records keep the parent chain intact and tool results

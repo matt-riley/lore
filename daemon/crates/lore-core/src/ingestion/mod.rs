@@ -234,14 +234,13 @@ pub fn capture_source(
     report
 }
 
-/// Whether a sweep can skip a source: fully captured by the current parser under
-/// its current approval, and not written to since. Capturing it again would only
+/// Whether a sweep can skip a source: fully captured under its current approval,
+/// and not written to since. Capturing it again would only
 /// rewrite its checkpoint. The pending queue still rechecks every source in turn.
 pub fn is_unchanged(store: &Store, root: &ResolvedSourceRoot, row: &SourceRow) -> bool {
     if row.state != "caught_up"
         || row.client == "copilot"
         || row.offset != row.observed_size
-        || row.parser_version != parsers::parser_version(&row.client)
         || !root.pi_workspaces.is_empty()
     {
         return false;
@@ -324,15 +323,11 @@ fn capture_jsonl(
     let anchored = observed_size >= row.offset
         && row.prefix_hash == prior_prefix
         && row.boundary_hash == boundary_hash;
-    // An unchanged file captured by an older parser is read again from the
-    // start. Its generation stays, so its digest and dates do too.
-    let reparse = anchored && row.parser_version != parsers::parser_version(&row.client);
-    let resumed = anchored && !reparse;
     let (generation, generation_seq, offset, prefix_hash, _) = if anchored {
         (
             row.generation.clone(),
             row.generation_seq,
-            if reparse { 0 } else { row.offset },
+            row.offset,
             prefix_hash,
             boundary_hash,
         )
@@ -370,13 +365,7 @@ fn capture_jsonl(
     let mut parser = LineParser::new(
         &row.client,
         &path_identity(row, path),
-        // Parsing from the first record carries nothing over from the previous
-        // position or branches.
-        if resumed {
-            parser_state(row, store)
-        } else {
-            ParserState::default()
-        },
+        parser_state(row, store),
     );
     let mut records: Vec<SourceRecord> = Vec::new();
     let mut corrections: HashMap<String, String> = HashMap::new();
@@ -431,14 +420,19 @@ fn capture_jsonl(
         offset: consumed_to,
         prefix_hash,
         boundary_hash: hash_boundary(&mut file, consumed_to).ok().flatten(),
-        parser_version: parser.version().to_string(),
+        // A capture that continues an older parser's work keeps that version:
+        // its earlier records are only rebuilt by an explicit approved run.
+        parser_version: if anchored && row.offset > 0 {
+            row.parser_version.clone()
+        } else {
+            parser.version().to_string()
+        },
         state: state.to_string(),
-        skipped_records: skipped + if resumed { row.skipped_records } else { 0 },
+        skipped_records: row.skipped_records + skipped,
         pending_bytes: pending,
         last_error: None,
         records,
         retire: (!anchored).then(|| (row.generation.clone(), "superseded".into())),
-        replace_records: reparse,
         now_ms,
         parser_state,
         corrections,
@@ -757,7 +751,6 @@ fn capture_copilot(store: &Store, path: &Path, row: &SourceRow, now_ms: i64) -> 
         last_error: None,
         records,
         retire: None,
-        replace_records: false,
         now_ms,
         parser_state,
         corrections: HashMap::new(),

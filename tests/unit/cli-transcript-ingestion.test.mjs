@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ingestCliTranscript, validateCliTranscriptIdentity } from "../../lib/clients/cli-transcript-ingestion.mjs";
+import { drainCliTranscript, ingestCliTranscript, validateCliTranscriptIdentity } from "../../lib/clients/cli-transcript-ingestion.mjs";
 
 test("explicit capture validates native transcript identities before ingestion", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "lore-capture-identity-"));
@@ -296,5 +296,86 @@ test("large revisions to earlier Antigravity steps are captured before window ev
     const captured = [];
     await ingestCliTranscript({ ...args, capture: (a) => captured.push(a) });
     assert.ok(captured.at(-1).turns.some((turn) => turn.user_message === revised));
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+const claudeTurn = (uuid, parentUuid, role, content, extra = {}) => ({
+  uuid, parentUuid, type: role, sessionId: "s", message: { role, content }, ...extra,
+});
+
+test("records between Claude turns keep the conversation in one branch", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "lore-claude-links-"));
+  try {
+    const file = path.join(home, "t.jsonl");
+    const db = fakeDb();
+    const captures = [];
+    const args = { db, client: "claude", sessionId: "c", transcriptPath: file, capture: (a) => captures.push(a) };
+    const append = async (records) => {
+      await writeFile(file, records.map((record) => `${JSON.stringify(record)}\n`).join(""), { flag: "a" });
+      return drainCliTranscript(args);
+    };
+    await append([
+      claudeTurn("u1", null, "user", "first question"),
+      { uuid: "att", parentUuid: "u1", type: "attachment" },
+      claudeTurn("tool", "att", "assistant", [{ type: "tool_use", id: "t", name: "Bash", input: {} }]),
+      claudeTurn("out", "tool", "user", [{ type: "tool_result", tool_use_id: "t", content: "output" }]),
+      claudeTurn("a1", "out", "assistant", "first answer"),
+    ]);
+    // Hidden context, a compaction and its summary sit before the next turn,
+    // and a subagent's records are not part of the conversation at all.
+    await append([
+      claudeTurn("meta", "a1", "user", "hidden context", { isMeta: true }),
+      { uuid: "cut", parentUuid: null, logicalParentUuid: "meta", type: "system", subtype: "compact_boundary" },
+      claudeTurn("sum", "cut", "user", "summary of the session", { isCompactSummary: true }),
+    ]);
+    await append([
+      claudeTurn("side", null, "user", "subagent task", { isSidechain: true }),
+      claudeTurn("u2", "sum", "user", "second question"),
+    ]);
+    assert.deepEqual(captures.at(-1).turns.map((turn) => [turn.user_message, turn.assistant_response]), [
+      ["first question", "first answer"],
+      ["second question", ""],
+    ]);
+    assert.deepEqual(captures.flatMap((capture) => capture.retiredSourceRecordIds), []);
+    assert.equal(captures.at(-1).claudeRecords.at(-1).parentUuid, "a1");
+    // Editing the first question is still a fork.
+    await append([claudeTurn("u3", null, "user", "rewritten question")]);
+    assert.deepEqual(captures.at(-1).turns.map((turn) => turn.user_message), ["rewritten question"]);
+    assert.equal(captures.at(-1).retiredSourceRecordIds.length, 3);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("a checkpoint from before links were tracked keeps its branch", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "lore-claude-upgrade-"));
+  try {
+    const file = path.join(home, "t.jsonl");
+    const line = (record) => `${JSON.stringify(record)}\n`;
+    await writeFile(file, line(claudeTurn("u1", null, "user", "question")) + line({ uuid: "att", parentUuid: "u1", type: "attachment" }));
+    const db = fakeDb();
+    const captures = [];
+    const args = { db, client: "claude", sessionId: "c", transcriptPath: file, capture: (a) => captures.push(a) };
+    await ingestCliTranscript(args);
+    const saved = db.getIngestionCheckpoint("claude", "c");
+    delete saved.adapterState.links;
+    db.saveIngestionCheckpoint("claude", "c", { ...saved, expectedCheckpointRevision: saved.checkpointRevision });
+    await writeFile(file, line(claudeTurn("a1", "att", "assistant", "answer")), { flag: "a" });
+    await ingestCliTranscript(args);
+    assert.equal(captures.at(-1).turns[0].user_message, "question");
+    assert.equal(captures.at(-1).turns[0].assistant_response, "answer");
+    assert.deepEqual(captures.at(-1).retiredSourceRecordIds, []);
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("one drain catches up a turn longer than a single delta", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "lore-drain-"));
+  try {
+    const file = path.join(home, "t.jsonl");
+    const records = Array.from({ length: 60 }, (_, index) => claudeTurn(`r${index}`, index ? `r${index - 1}` : null,
+      index % 2 ? "assistant" : "user", `message ${index}`));
+    // The writer has not finished its last record, which must not spin the drain.
+    await writeFile(file, `${records.map(JSON.stringify).join("\n")}\n{"uuid":`);
+    const result = await drainCliTranscript({ db: fakeDb(), client: "claude", sessionId: "c", transcriptPath: file, budgetMs: 10_000 });
+    assert.equal(result.records, 60);
+    assert.equal(result.checkpoint.adapterState.turns.at(-1).assistant_response, "message 59");
   } finally { await rm(home, { recursive: true, force: true }); }
 });

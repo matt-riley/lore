@@ -42,6 +42,18 @@ function buildEpisode(overrides = {}) {
 }
 
 describe("evaluateMemoryHygieneCandidate", () => {
+  for (const token of ["20261201", "defaced"]) {
+    test(`a shared "${token}" is not evidence of a shared commit`, async () => {
+      const result = await evaluateMemoryHygieneCandidate({
+        memory: buildMemory({ content: `Fix the ${token} report export.` }),
+        episodes: [buildEpisode({ summary: `Merged the ${token} dashboard into main.`, actions: [`Completed and merged ${token}.`] })],
+        repository: "matt-riley/lore",
+        isCommitAncestor: async () => true,
+      });
+      assert.notEqual(result.disposition, "resolved");
+    });
+  }
+
   test("resolves a repo-scoped commit promotion when the commit is now an ancestor", async () => {
     const result = await evaluateMemoryHygieneCandidate({
       memory: buildMemory(),

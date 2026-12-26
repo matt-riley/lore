@@ -194,16 +194,17 @@ impl Store {
         dry_run: bool,
         now_ms: i64,
     ) -> CoreResult<Option<String>> {
-        if self.maintenance_has_active_claim(task, scope)? {
-            return Ok(None);
-        }
         let run_id = uuid::Uuid::new_v4().to_string();
         let mut connection = self.writer.lock().expect("writer lock");
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // The active-claim check is part of the insert, so a manual run and a
+        // scheduled tick cannot both claim the task.
         let inserted = transaction.execute(
             "INSERT INTO maintenance_runs (run_id, task, scope, trigger, state, dry_run, started_ms) \
-             VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
+             SELECT ?1, ?2, ?3, ?4, 'queued', ?5, ?6 WHERE NOT EXISTS ( \
+             SELECT 1 FROM maintenance_runs WHERE task = ?2 AND scope = ?3 \
+             AND state IN ('queued', 'running'))",
             params![run_id, task, scope, trigger, dry_run as i64, now_ms],
         )?;
         if inserted == 0 {
@@ -211,6 +212,18 @@ impl Store {
         }
         transaction.commit()?;
         Ok(Some(run_id))
+    }
+
+    /// Close runs a previous daemon process left queued or running. Only the
+    /// daemon holding the store lock may call this, before it claims any work:
+    /// otherwise a run killed part-way would block its task forever.
+    pub fn maintenance_close_orphans(&self, now_ms: i64) -> CoreResult<usize> {
+        let connection = self.writer.lock().expect("writer lock");
+        Ok(connection.execute(
+            "UPDATE maintenance_runs SET state = 'cancelled', finished_ms = ?1 \
+             WHERE state IN ('queued', 'running')",
+            params![now_ms],
+        )?)
     }
 
     /// Finish a claimed run and advance the task's due time by its cadence.
@@ -369,7 +382,7 @@ impl Store {
     /// Active memories whose expiry has passed: hygiene candidates, reported
     /// in shadow mode and marked only by an explicit manual apply.
     /// Memories that hygiene may retire: expired rows, plus identical copies
-    /// (same content hash, same scope and repository) beyond the oldest one.
+    /// (same kind, content hash, scope and repository) beyond the one to keep.
     /// Duplicates are retired rather than merged so the exact-content rows stay
     /// recoverable through the run marker.
     pub fn hygiene_candidates(&self, now_ms: i64, limit: usize) -> CoreResult<Vec<Value>> {
@@ -396,20 +409,28 @@ impl Store {
             candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
         }
         {
-            // Keep the oldest copy of each identical group (ties broken by id)
-            // so the surviving row is stable across runs.
+            // A copy is redundant only when a live one outlasts it with at least
+            // its authority; between equals the oldest wins (ties broken by id),
+            // so the surviving row is stable across runs. An expired or
+            // sooner-expiring copy must never displace a longer-lived one.
             let mut statement = connection.prepare(
                 "SELECT id, revision, content_hash, scope, repository FROM memories m \
                  WHERE forgotten = 0 AND superseded_by IS NULL \
+                 AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?2) \
                  AND EXISTS (SELECT 1 FROM memories keeper WHERE keeper.forgotten = 0 \
                    AND keeper.superseded_by IS NULL AND keeper.content_hash = m.content_hash \
                    AND COALESCE(keeper.repository, '') = COALESCE(m.repository, '') \
-                   AND keeper.scope = m.scope \
-                   AND (keeper.created_ms < m.created_ms \
+                   AND keeper.scope = m.scope AND keeper.kind = m.kind \
+                   AND COALESCE(keeper.expires_at_ms, 9223372036854775807) \
+                     >= COALESCE(m.expires_at_ms, 9223372036854775807) \
+                   AND (keeper.authority = 'manual') >= (m.authority = 'manual') \
+                   AND (keeper.expires_at_ms IS NOT m.expires_at_ms \
+                        OR (keeper.authority = 'manual') > (m.authority = 'manual') \
+                        OR keeper.created_ms < m.created_ms \
                         OR (keeper.created_ms = m.created_ms AND keeper.id < m.id))) \
                  ORDER BY m.created_ms ASC, m.id ASC LIMIT ?1",
             )?;
-            let rows = statement.query_map(params![limit], |row| {
+            let rows = statement.query_map(params![limit, now_ms], |row| {
                 Ok(json!({
                     "id": row.get::<_, String>(0)?,
                     "revision": row.get::<_, i64>(1)?,
@@ -458,11 +479,17 @@ impl Store {
             let content_hash = candidate["contentHash"].as_str().unwrap_or("");
             let scope = candidate["scope"].as_str().unwrap_or("repo");
             let repository = candidate["repository"].as_str();
-            revision += 1;
-            transaction.execute(
-                "UPDATE memories SET forgotten = 1, revision = ?2, updated_ms = ?3 WHERE id = ?1",
-                params![id, revision, now_ms],
+            // Only the exact row that was reviewed is retired: one changed or
+            // forgotten since the candidate read is left alone.
+            let changed = transaction.execute(
+                "UPDATE memories SET forgotten = 1, revision = ?2, updated_ms = ?3 \
+                 WHERE id = ?1 AND forgotten = 0 AND superseded_by IS NULL AND revision = ?4",
+                params![id, revision + 1, now_ms, candidate["revision"].as_i64()],
             )?;
+            if changed == 0 {
+                continue;
+            }
+            revision += 1;
             transaction.execute(
                 "INSERT INTO suppressions (memory_id, scope, repository, fingerprint, reason, revision, created_ms, state) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active') \

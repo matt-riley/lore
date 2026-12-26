@@ -27,6 +27,17 @@ export function isRetryableTransportError(error) {
   return /timed out|socket hang up|connection refused|no such file or directory/i.test(message);
 }
 
+/**
+ * Whether the daemon refused a write outright, so nothing was committed. A
+ * server fault may follow a commit, and an earlier attempt with an unknown
+ * outcome proves nothing either way.
+ */
+function refusedOutright(error) {
+  return error?.retryable === false
+    && !(error.statusCode >= 500)
+    && error.reason !== "IDEMPOTENCY_OUTCOME_UNKNOWN";
+}
+
 export function createHostSession({
   socketPath,
   clientId = "host-adapter",
@@ -133,7 +144,7 @@ export function createHostSession({
       // A definitive daemon rejection only proves nothing committed when no
       // earlier attempt was transport-ambiguous; anything else may have
       // committed and stays for retry.
-      if (error?.retryable === false && !ambiguous) journal?.discard(key);
+      if (refusedOutright(error) && !ambiguous) journal?.discard(key);
       throw error;
     }
     journal?.complete(key);
@@ -195,7 +206,7 @@ export function createHostSession({
           mismatch.reason = "STORE_MISMATCH";
           throw mismatch;
         }
-        if (error?.retryable === false) journal.discard(key);
+        if (refusedOutright(error)) journal.discard(key);
         throw error;
       }
       journal.complete(key);

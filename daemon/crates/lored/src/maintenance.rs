@@ -238,7 +238,7 @@ pub fn maintenance_tick(
             outcome.failed,
             outcome.needs_attention,
             Some(outcome.detail),
-            now_ms,
+            lore_core::now_ms(),
         );
         started.push(run_id);
     }

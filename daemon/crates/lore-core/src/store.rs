@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use protocol::{
     ForgetParams, ForgetResult, MAX_BODY_BYTES, MemoryRecord, RecallDiagnostics, RecallParams,
@@ -39,6 +39,7 @@ pub use embedding::{
     ClaimedJob, CompleteOutcome, EmbeddingCounts, FailOutcome, JobView, ReconcilePage,
     StoredVector, blob_to_vector, jittered_backoff_ms, vector_norm,
 };
+pub use extraction::GENERATION_TOO_LARGE;
 pub use governance::REPAIR_SOURCE_LIMIT_BYTES;
 pub use maintenance::{
     DEFAULT_MAINTENANCE_SCOPE, MAINTENANCE_TASK_NAMES, MaintenanceRunRow, MaintenanceTaskRow,
@@ -1036,23 +1037,10 @@ impl Store {
         ensure_within(deadline)?;
         let index = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
         let connection = self.readers[index].lock().expect("reader lock");
-        let done = Arc::new(AtomicBool::new(false));
-        let expired = Arc::new(AtomicBool::new(false));
-        let watchdog = deadline.map(|deadline_at| {
-            start_watchdog(
-                connection.get_interrupt_handle(),
-                deadline_at,
-                Arc::clone(&done),
-                Arc::clone(&expired),
-            )
-        });
+        let watchdog =
+            deadline.map(|limit| Watchdog::start(connection.get_interrupt_handle(), limit));
         let result = self.recall_on(&connection, params, now_ms, limit, context_bytes, deadline);
-        done.store(true, Ordering::Release);
-        if let Some(watchdog) = watchdog {
-            // The watchdog returns within one poll of `done`, so this join is brief.
-            let _ = watchdog.join();
-        }
-        if expired.load(Ordering::Acquire) {
+        if watchdog.is_some_and(Watchdog::finish) {
             return Err(CoreError::deadline("recall deadline exceeded"));
         }
         result
@@ -1302,14 +1290,14 @@ impl Store {
         }
 
         let fts = retrieval::fts_query(&terms);
-        let mut pool = self.fetch_candidates(&transaction, &fts, params, now_ms)?;
+        let (mut pool, mut truncated) =
+            self.fetch_candidates(&transaction, &fts, params, now_ms)?;
         if pool.is_empty() && terms.len() > 1 {
             let fallback = retrieval::fts_query_or(&terms);
-            pool = self.fetch_candidates(&transaction, &fallback, params, now_ms)?;
+            (pool, truncated) = self.fetch_candidates(&transaction, &fallback, params, now_ms)?;
         }
         ensure_within(deadline)?;
 
-        let truncated = pool.len() >= self.limits.candidate_pool;
         let (mut topical_selected, topical_budget) = Self::select_topical(
             &standing,
             &mut required,
@@ -1414,17 +1402,16 @@ impl Store {
                 truncated: false,
             });
         }
-        let mut pool =
+        let (mut pool, mut truncated) =
             self.fetch_candidates(&transaction, &retrieval::fts_query(&terms), params, now_ms)?;
         if pool.is_empty() && terms.len() > 1 {
-            pool = self.fetch_candidates(
+            (pool, truncated) = self.fetch_candidates(
                 &transaction,
                 &retrieval::fts_query_or(&terms),
                 params,
                 now_ms,
             )?;
         }
-        let truncated = pool.len() >= self.limits.candidate_pool;
         Ok(LexicalSnapshot {
             memory_revision,
             derived_generation,
@@ -1451,16 +1438,8 @@ impl Store {
         ensure_within(deadline)?;
         let index = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
         let connection = self.readers[index].lock().expect("reader lock");
-        let done = Arc::new(AtomicBool::new(false));
-        let expired = Arc::new(AtomicBool::new(false));
-        let watchdog = deadline.map(|deadline_at| {
-            start_watchdog(
-                connection.get_interrupt_handle(),
-                deadline_at,
-                Arc::clone(&done),
-                Arc::clone(&expired),
-            )
-        });
+        let watchdog =
+            deadline.map(|limit| Watchdog::start(connection.get_interrupt_handle(), limit));
         let result = self.recall_fused_on(
             &connection,
             params,
@@ -1471,12 +1450,7 @@ impl Store {
             semantic,
             deadline,
         );
-        done.store(true, Ordering::Release);
-        if let Some(watchdog) = watchdog {
-            // The watchdog returns within one poll of `done`, so this join is brief.
-            let _ = watchdog.join();
-        }
-        if expired.load(Ordering::Acquire) {
+        if watchdog.is_some_and(Watchdog::finish) {
             return Err(CoreError::deadline("recall deadline exceeded"));
         }
         result
@@ -1515,21 +1489,20 @@ impl Store {
                 if terms.is_empty() {
                     (Vec::new(), false)
                 } else {
-                    let mut pool = self.fetch_candidates(
+                    let (mut pool, mut truncated) = self.fetch_candidates(
                         &transaction,
                         &retrieval::fts_query(&terms),
                         params,
                         now_ms,
                     )?;
                     if pool.is_empty() && terms.len() > 1 {
-                        pool = self.fetch_candidates(
+                        (pool, truncated) = self.fetch_candidates(
                             &transaction,
                             &retrieval::fts_query_or(&terms),
                             params,
                             now_ms,
                         )?;
                     }
-                    let truncated = pool.len() >= self.limits.candidate_pool;
                     (pool, truncated)
                 }
             }
@@ -1546,6 +1519,12 @@ impl Store {
                 let mut after: Option<String> = None;
                 let mut scanned = 0usize;
                 let mut budget_exhausted = false;
+                // Scoring gets half of the time left. An unfinished scan then falls
+                // back to the lexical ranking instead of failing the whole recall.
+                let scan_deadline = deadline.map(|limit| {
+                    let now = Instant::now();
+                    now + limit.saturating_duration_since(now) / 2
+                });
                 while scanned < MAX_VECTOR_SCAN {
                     let page = self.vector_page(
                         &transaction,
@@ -1568,7 +1547,7 @@ impl Store {
                             vector_rank.push((stored.memory_id, score));
                         }
                     }
-                    if ensure_within(deadline).is_err() {
+                    if ensure_within(scan_deadline).is_err() {
                         budget_exhausted = true;
                         break;
                     }
@@ -1812,13 +1791,14 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Matching candidates plus whether the pool limit cut the match list short.
     fn fetch_candidates(
         &self,
         connection: &Connection,
         fts: &str,
         params: &RecallParams,
         now_ms: i64,
-    ) -> CoreResult<Vec<MemoryRecord>> {
+    ) -> CoreResult<(Vec<MemoryRecord>, bool)> {
         let mut sql = String::from(
             "SELECT m.id, m.kind, m.content, m.scope, m.repository, m.authority, m.confidence, \
              m.created_ms, m.updated_ms, m.expires_at_ms, m.source_session_id, m.tags_json, \
@@ -1861,7 +1841,10 @@ impl Store {
                 tags: parse_tags(&tags_json),
             })
         })?;
-        Ok(collapse_duplicates(rows.collect::<Result<Vec<_>, _>>()?))
+        let records = rows.collect::<Result<Vec<_>, _>>()?;
+        // Counted before duplicates collapse: the limit applies to stored rows.
+        let truncated = records.len() >= self.limits.candidate_pool;
+        Ok((collapse_duplicates(records), truncated))
     }
 }
 
@@ -1891,31 +1874,41 @@ fn collapse_duplicates(records: Vec<MemoryRecord>) -> Vec<MemoryRecord> {
         .collect()
 }
 
-/// Interrupt a query that is still running at its deadline. The watchdog returns
-/// as soon as `done` is set, so a fast query never leaves a thread polling until
-/// the deadline, and the caller joins it once the query finishes.
-fn start_watchdog(
-    handle: rusqlite::InterruptHandle,
-    deadline_at: Instant,
+/// Interrupts a query that is still running at its deadline. Its thread sleeps
+/// until the deadline and is woken as soon as the query finishes, so a fast query
+/// does not wait for it.
+struct Watchdog {
     done: Arc<AtomicBool>,
-    expired: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        loop {
-            if done.load(Ordering::Acquire) {
-                return;
+    thread: std::thread::JoinHandle<bool>,
+}
+
+impl Watchdog {
+    fn start(handle: rusqlite::InterruptHandle, deadline_at: Instant) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&done);
+        let thread = std::thread::spawn(move || {
+            loop {
+                if finished.load(Ordering::Acquire) {
+                    return false;
+                }
+                let now = Instant::now();
+                if now >= deadline_at {
+                    break;
+                }
+                std::thread::park_timeout(deadline_at - now);
             }
-            let now = Instant::now();
-            if now >= deadline_at {
-                break;
-            }
-            std::thread::sleep((deadline_at - now).min(Duration::from_millis(5)));
-        }
-        if !done.load(Ordering::Acquire) {
-            expired.store(true, Ordering::Release);
             handle.interrupt();
-        }
-    })
+            true
+        });
+        Self { done, thread }
+    }
+
+    /// Stop watching. True when the deadline passed first.
+    fn finish(self) -> bool {
+        self.done.store(true, Ordering::Release);
+        self.thread.thread().unpark();
+        self.thread.join().unwrap_or(false)
+    }
 }
 
 fn ensure_within(deadline: Option<Instant>) -> CoreResult<()> {
@@ -2132,40 +2125,31 @@ fn store_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn watchdog_returns_at_once_when_the_query_finishes_first() {
         let connection = Connection::open_in_memory().expect("open");
-        let done = Arc::new(AtomicBool::new(false));
-        let expired = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
-        let watchdog = start_watchdog(
+        let watchdog = Watchdog::start(
             connection.get_interrupt_handle(),
             started + Duration::from_secs(60),
-            Arc::clone(&done),
-            Arc::clone(&expired),
         );
-        done.store(true, Ordering::Release);
-        watchdog.join().expect("watchdog thread");
+        assert!(!watchdog.finish());
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "a finished query must not wait for its deadline"
         );
-        assert!(!expired.load(Ordering::Acquire));
     }
 
     #[test]
     fn watchdog_marks_expiry_when_the_deadline_passes_first() {
         let connection = Connection::open_in_memory().expect("open");
-        let done = Arc::new(AtomicBool::new(false));
-        let expired = Arc::new(AtomicBool::new(false));
-        let watchdog = start_watchdog(
+        let watchdog = Watchdog::start(
             connection.get_interrupt_handle(),
             Instant::now() + Duration::from_millis(20),
-            Arc::clone(&done),
-            Arc::clone(&expired),
         );
-        watchdog.join().expect("watchdog thread");
-        assert!(expired.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(watchdog.finish());
     }
 }

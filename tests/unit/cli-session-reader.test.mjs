@@ -107,3 +107,16 @@ test("Claude message with system-reminder blocks strips them", () => {
   assert.equal(parsed.turns[0].user_message, "Test the changes");
   assert(!parsed.turns[0].user_message.includes("system-reminder"));
 });
+
+test("Claude compaction and subagent records do not cut the conversation", () => {
+  const turn = (uuid, parentUuid, role, content, extra = {}) => ({ uuid, parentUuid, type: role, message: { role, content }, ...extra });
+  const { turns } = parse("claude", [
+    turn("u1", null, "user", "first question"),
+    turn("a1", "u1", "assistant", "first answer"),
+    { uuid: "cut", parentUuid: null, logicalParentUuid: "a1", type: "system" },
+    turn("sum", "cut", "user", "summary", { isCompactSummary: true }),
+    turn("u2", "sum", "user", "second question"),
+    turn("side", null, "user", "subagent task", { isSidechain: true }),
+  ]);
+  assert.deepEqual(turns.map((entry) => entry.user_message), ["first question", "second question"]);
+});

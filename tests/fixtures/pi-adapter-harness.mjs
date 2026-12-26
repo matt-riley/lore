@@ -28,11 +28,14 @@ if (process.env.LORE_PI_FAKE_EXEC_PATH) {
 const { default: registerLore } = await import(pathToFileURL(adapterPath));
 const handlers = new Map();
 const tools = new Map();
+const commands = new Map();
 const pi = {
   on(name, handler) {
     handlers.set(name, handler);
   },
-  registerCommand() {},
+  registerCommand(name, definition) {
+    commands.set(name, definition);
+  },
   registerTool(definition) {
     tools.set(definition.name, definition);
   },
@@ -51,6 +54,21 @@ const ctx = {
 
 assert.equal(handlers.has("session_start"), true);
 assert.equal(handlers.has("before_agent_start"), true);
+
+if (process.env.LORE_PI_TRANSPORT_MODE === "fail-start-once") {
+  // The first start fails. Hooks then wait before trying again, but a command
+  // the user typed does not.
+  const launchCount = () => readFileSync(process.env.LORE_PI_TRANSPORT_LAUNCHES, "utf8").trim().split("\n").length;
+  await handlers.get("session_start")({}, ctx);
+  await handlers.get("session_start")({}, ctx);
+  assert.equal(launchCount(), 1);
+  await commands.get("lore").handler("status", ctx);
+  assert.equal(launchCount(), 2);
+  await handlers.get("session_shutdown")({}, ctx);
+  console.log(JSON.stringify({ ok: true }));
+  rmSync(tempDir, { recursive: true, force: true });
+  process.exit(0);
+}
 
 // Two simultaneous hooks must share one initialization handshake.
 await Promise.all([

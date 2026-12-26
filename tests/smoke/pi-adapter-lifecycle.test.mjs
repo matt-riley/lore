@@ -82,3 +82,33 @@ test("pi adapter resolves node from PATH instead of a non-node process.execPath"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a typed /lore command starts the worker without waiting out the retry delay", {
+  skip: !STRIP_TYPES_AVAILABLE,
+}, () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "lore-pi-retry-test-"));
+  const config = path.join(dir, "lore.json");
+  writeFileSync(config, JSON.stringify({ enabled: true }));
+  try {
+    const result = spawnSync(process.execPath, [
+      "--experimental-strip-types",
+      "--experimental-loader",
+      LOADER,
+      HARNESS,
+    ], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        LORE_CONFIG: config,
+        LORE_PI_TRANSPORT_MODE: "fail-start-once",
+        LORE_PI_TRANSPORT_LAUNCHES: path.join(dir, "launches"),
+        LORE_PI_TRANSPORT_ONCE_STATE: path.join(dir, "once"),
+      },
+      timeout: 10_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

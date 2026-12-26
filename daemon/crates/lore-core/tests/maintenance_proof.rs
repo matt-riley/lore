@@ -268,3 +268,58 @@ fn explicit_forget_of_a_held_memory_survives_hygiene_rollback() {
         .expect("content");
     assert_eq!(content, "", "the explicitly forgotten content is cleared");
 }
+
+#[test]
+fn hygiene_never_retires_the_longest_lived_copy() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open(&config(dir.path())).expect("open");
+    let now = 2_000_000i64;
+    let content = "Use the staging bucket for release artifacts.";
+    let expired = retain(&store, "dup-1", content, Some(now - 1), now - 300);
+    let expiring = retain(&store, "dup-2", content, Some(now + 60_000), now - 200);
+    let permanent = retain(&store, "dup-3", content, None, now - 100);
+
+    let candidates = store.hygiene_candidates(now, 10).expect("candidates");
+    let ids: Vec<&str> = candidates
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(ids, [expired.as_str(), expiring.as_str()]);
+
+    store
+        .hygiene_apply(&candidates, "hygiene-auto:test", now)
+        .expect("apply");
+    assert_eq!(forgotten_flag(dir.path(), &permanent), 0);
+    assert!(recall(&store, "staging bucket release", now).contains(content));
+}
+
+#[test]
+fn hygiene_skips_a_candidate_that_changed_after_the_read() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open(&config(dir.path())).expect("open");
+    let now = 2_000_000i64;
+    let id = retain(&store, "stale-1", "Rotates weekly.", Some(now - 1), now - 9);
+    let mut candidates = store.hygiene_candidates(now, 10).expect("candidates");
+    candidates[0]["revision"] = 999.into();
+    let applied = store
+        .hygiene_apply(&candidates, "hygiene-auto:test", now)
+        .expect("apply");
+    assert_eq!(applied, 0);
+    assert_eq!(forgotten_flag(dir.path(), &id), 0);
+    assert_eq!(marker_rows(dir.path()), 0);
+}
+
+#[test]
+fn a_run_left_open_by_a_dead_daemon_does_not_block_its_task() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open(&config(dir.path())).expect("open");
+    let claim = |now| {
+        store
+            .maintenance_claim("indexUpkeep", "global", "scheduled", false, now)
+            .expect("claim")
+    };
+    assert!(claim(1_000).is_some());
+    assert!(claim(2_000).is_none());
+    assert_eq!(store.maintenance_close_orphans(3_000).expect("close"), 1);
+    assert!(claim(4_000).is_some());
+}

@@ -43,12 +43,19 @@ fn run_cli_with_env(
 
 /// Fake daemon over a Unix socket, serving one canned body per request.
 fn fake_daemon(bodies: Vec<String>) -> (PathBuf, tempfile::TempDir, std::thread::JoinHandle<()>) {
+    fake_daemon_with_status(bodies.into_iter().map(|body| (200, body)).collect())
+}
+
+/// Like `fake_daemon`, with an HTTP status for each body.
+fn fake_daemon_with_status(
+    bodies: Vec<(u16, String)>,
+) -> (PathBuf, tempfile::TempDir, std::thread::JoinHandle<()>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("fake.sock");
     let listener = UnixListener::bind(&socket).expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");
     let handle = std::thread::spawn(move || {
-        for body in bodies {
+        for (status, body) in bodies {
             let started = Instant::now();
             let mut stream = loop {
                 match listener.accept() {
@@ -79,7 +86,7 @@ fn fake_daemon(bodies: Vec<String>) -> (PathBuf, tempfile::TempDir, std::thread:
                 }
             }
             let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -504,4 +511,133 @@ fn a_stalled_repository_lookup_still_answers_within_the_hook_budget() {
         started.elapsed() < std::time::Duration::from_secs(5),
         "bounded by the hook budget"
     );
+}
+
+fn status_body() -> String {
+    serde_json::json!({
+        "ok": true,
+        "requestId": "s",
+        "storeId": "store-abc",
+        "result": { "readiness": "ready" }
+    })
+    .to_string()
+}
+
+fn sent(seen: &std::sync::Mutex<Vec<String>>, index: usize) -> serde_json::Value {
+    let requests = seen.lock().expect("seen");
+    let body = requests[index]
+        .split_once("\r\n\r\n")
+        .map_or(requests[index].as_str(), |(_, body)| body);
+    serde_json::from_str(body).expect("request JSON")
+}
+
+#[test]
+fn audit_writes_name_the_store_and_carry_a_fresh_key() {
+    // The daemon refuses an admin request without a store, and an admin write
+    // without a key, so both must be sent or the command can never succeed.
+    let applied = serde_json::json!({
+        "ok": true,
+        "requestId": "r",
+        "storeId": "store-abc",
+        "result": { "state": "applied", "runId": "run-1" }
+    })
+    .to_string();
+    let (socket, _dir, handle, seen) =
+        fake_daemon_capturing(vec![status_body(), applied.clone(), status_body(), applied]);
+    let socket = socket.to_str().expect("utf8");
+    for _ in 0..2 {
+        let (code, _, stderr) = run_cli(
+            &["--socket", socket, "audit", "apply", "--run", "run-1"],
+            None,
+        );
+        assert_eq!(code, 0, "{stderr}");
+    }
+    handle.join().expect("fake daemon");
+    let (first, second) = (sent(&seen, 1), sent(&seen, 3));
+    assert_eq!(first["meta"]["expectedStoreId"], "store-abc");
+    let key = |request: &serde_json::Value| request["params"]["idempotencyKey"].clone();
+    assert!(key(&first).is_string(), "{first}");
+    assert_ne!(key(&first), key(&second), "each run is its own request");
+}
+
+#[test]
+fn a_refused_write_leaves_nothing_to_retry() {
+    let refused = serde_json::json!({
+        "ok": false,
+        "requestId": "r",
+        "storeId": "store-abc",
+        "error": { "code": "INVALID_ARGUMENT", "reason": "INVALID_CONTENT", "retryable": false }
+    })
+    .to_string();
+    let (socket, dir, handle) = fake_daemon_with_status(vec![(200, status_body()), (400, refused)]);
+    let home = dir.path().join("data");
+    let args = [
+        "--socket",
+        socket.to_str().expect("utf8"),
+        "--data-dir",
+        home.to_str().expect("utf8"),
+    ];
+    let (code, _, _) = run_cli(
+        &[&args[..], &["tool", "lore_retain"]].concat(),
+        Some(r#"{"idempotencyKey":"refused-1","type":"note","content":""}"#),
+    );
+    assert_ne!(code, 0);
+    handle.join().expect("fake daemon");
+    let (code, stdout, stderr) = run_cli(
+        &[&args[..], &["retries", "list", "--output", "json"]].concat(),
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let entries: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(entries[0]["resolved"], true, "{entries}");
+    assert_eq!(entries[0]["outcome"], "discarded", "{entries}");
+}
+
+#[test]
+fn a_write_that_failed_inside_the_daemon_stays_retryable() {
+    let failed = serde_json::json!({
+        "ok": false,
+        "requestId": "r",
+        "storeId": "store-abc",
+        "error": { "code": "INTERNAL", "reason": "OPERATION_PANICKED", "retryable": false }
+    })
+    .to_string();
+    let (socket, dir, handle) = fake_daemon_with_status(vec![(200, status_body()), (500, failed)]);
+    let home = dir.path().join("data");
+    let args = [
+        "--socket",
+        socket.to_str().expect("utf8"),
+        "--data-dir",
+        home.to_str().expect("utf8"),
+    ];
+    let (code, _, _) = run_cli(
+        &[&args[..], &["tool", "lore_retain"]].concat(),
+        Some(r#"{"idempotencyKey":"failed-1","type":"note","content":"Keep me."}"#),
+    );
+    assert_ne!(code, 0);
+    handle.join().expect("fake daemon");
+    let (code, stdout, stderr) = run_cli(
+        &[&args[..], &["retries", "list", "--output", "json"]].concat(),
+        None,
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let entries: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(entries[0]["key"], "failed-1", "{entries}");
+    assert_ne!(entries[0]["resolved"], true, "{entries}");
+}
+
+#[test]
+fn analyze_refuses_input_that_is_not_an_object() {
+    let (code, _, stderr) = run_cli(
+        &[
+            "--socket",
+            "/tmp/does-not-exist.sock",
+            "analyze",
+            "--kind",
+            "expand",
+        ],
+        Some("[1]"),
+    );
+    assert_ne!(code, 0);
+    assert!(stderr.contains("must be a JSON object"), "{stderr}");
 }

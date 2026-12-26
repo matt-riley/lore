@@ -335,6 +335,19 @@ describe("completeDeferredExtraction owner token guard", { skip: SKIP_NO_FTS5 },
     assert.equal(row.status, "completed");
   });
 
+  test("keeps a request that arrived while the job was running", () => {
+    const { db } = fixture;
+    seedDeferredJob(db, { sessionId: "sess-comp-requeue" });
+    db.claimDeferredExtraction("sess-comp-requeue", "worker");
+    db.db.prepare("UPDATE deferred_extraction SET started_at = '2020-01-01T00:00:00.000Z' WHERE session_id = ?").run("sess-comp-requeue");
+    db.enqueueDeferredExtraction({ sessionId: "sess-comp-requeue", repository: "fixture-repo" });
+    db.completeDeferredExtraction("sess-comp-requeue", "worker");
+    assert.equal(readJob(db, "sess-comp-requeue").status, "pending");
+    assert.equal(db.claimDeferredExtraction("sess-comp-requeue", "worker-2"), true);
+    db.completeDeferredExtraction("sess-comp-requeue", "worker-2");
+    assert.equal(readJob(db, "sess-comp-requeue").status, "completed");
+  });
+
   test("does not overwrite a reclaimed job when a stale worker tries to complete", () => {
     const { db } = fixture;
     const expiredLease = new Date(Date.now() - 1000).toISOString();

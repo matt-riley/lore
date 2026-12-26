@@ -68,6 +68,14 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("static extraction pattern")
 }
 
+/// A pattern compiled once and reused: these predicates run on every sentence.
+macro_rules! pattern {
+    ($pattern:expr $(,)?) => {{
+        static PATTERN: LazyLock<Regex> = LazyLock::new(|| regex($pattern));
+        &*PATTERN
+    }};
+}
+
 struct Patterns {
     preference: Vec<Regex>,
     prohibition_lead: Regex,
@@ -334,7 +342,7 @@ pub fn is_quoted_sentence(text: &str) -> bool {
     if quote_counts_are_odd(trimmed) {
         return true;
     }
-    let quoted_whole = regex(r#"(?i)^(?:"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|'[^'\n]*')\s*[.!?]?$"#);
+    let quoted_whole = pattern!(r#"(?i)^(?:"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|'[^'\n]*')\s*[.!?]?$"#);
     if quoted_whole.is_match(trimmed) {
         return true;
     }
@@ -466,7 +474,7 @@ fn is_rejection(text: &str) -> bool {
             .avoidance
             .iter()
             .any(|pattern| pattern.is_match(text) || pattern.is_match(&body))
-        || regex(r"(?i)^(?:please\s+)?(?:reject|avoid|stop)\s+.+").is_match(&body)
+        || pattern!(r"(?i)^(?:please\s+)?(?:reject|avoid|stop)\s+.+").is_match(&body)
 }
 
 /// Standing policy classification: `directive` or `rejected_approach`.
@@ -475,7 +483,7 @@ pub fn standing_directive_type(text: &str) -> Option<&'static str> {
         return None;
     }
     let body = directive_body(text);
-    let dont_forget = regex(r"(?i)^(?:please\s+)?(?:do not|don't)\s+forget\b").is_match(&body);
+    let dont_forget = pattern!(r"(?i)^(?:please\s+)?(?:do not|don't)\s+forget\b").is_match(&body);
     if !dont_forget
         && (is_prohibition(&body)
             || PATTERNS
@@ -492,7 +500,7 @@ pub fn standing_directive_type(text: &str) -> Option<&'static str> {
         .split(" so ")
         .next()
         .unwrap_or(&body);
-    let reported = regex(
+    let reported = pattern!(
         r"(?i)\b(?:says|said|asked|whether|claims|claimed|suggests|suggested|proposes|proposed)\b",
     );
     if reported.is_match(main_clause) {
@@ -505,10 +513,10 @@ pub fn standing_directive_type(text: &str) -> Option<&'static str> {
             "directive"
         });
     }
-    if regex(r"(?i)^[a-z][a-z0-9 ,'-]{1,90}?\s+is\s+not\s+acceptable\b").is_match(&body) {
+    if pattern!(r"(?i)^[a-z][a-z0-9 ,'-]{1,90}?\s+is\s+not\s+acceptable\b").is_match(&body) {
         return Some("rejected_approach");
     }
-    if regex(r"(?i)^[a-z][a-z0-9 ,'-]{1,90}?\s+(?:is|are)\s+mandatory\b").is_match(&body) {
+    if pattern!(r"(?i)^[a-z][a-z0-9 ,'-]{1,90}?\s+(?:is|are)\s+mandatory\b").is_match(&body) {
         return Some("directive");
     }
     None
@@ -549,7 +557,7 @@ pub fn is_hypothetical(text: &str) -> bool {
 /// One-off task requests and incident-scoped constraints are not standing.
 pub fn is_one_off(text: &str) -> bool {
     let body = directive_body(text);
-    let temporal = regex(
+    let temporal = pattern!(
         r"(?i)\b(?:just\s+this\s+once|this\s+time|for\s+(?:now|today)|(?:for|during)\s+this\s+(?:incident|run|request|response|reply|answer|attempt|reproduction|session|task)|(?:right\s+)?now|today)\b",
     );
     if temporal.is_match(text) || temporal.is_match(&body) {
@@ -558,13 +566,13 @@ pub fn is_one_off(text: &str) -> bool {
     if PATTERNS.task_constraint.is_match(&body) || PATTERNS.task_constraint.is_match(text) {
         return true;
     }
-    let standing_start = regex(
+    let standing_start = pattern!(
         r"(?i)^(?:as\s+(?:a\s+)?policy|in\s+(?:the\s+)?future|going\s+forward|from\s+now\s+on)\b",
     );
-    let always = regex(r"(?i)^(?:please\s+)?(?:(?:i|we)\s+)?(?:always|never|prefer)\b");
+    let always = pattern!(r"(?i)^(?:please\s+)?(?:(?:i|we)\s+)?(?:always|never|prefer)\b");
     let strong =
-        regex(r"(?i)^(?:i|we)\s+(?:really\s+)?prefer\b|^my\s+preference\s+is\b|^remember\b");
-    let repeated = regex(
+        pattern!(r"(?i)^(?:i|we)\s+(?:really\s+)?prefer\b|^my\s+preference\s+is\b|^remember\b");
+    let repeated = pattern!(
         r"(?i)\b(?:each|every)\s+[a-z]|\b(?:all|future)\s+(?:requests|responses|reports|incidents|mutations|reviews|commits|runs|projects)\b",
     );
     if always.is_match(&body)
@@ -581,7 +589,8 @@ pub fn is_one_off(text: &str) -> bool {
         .incident_artifact
         .iter()
         .any(|pattern| pattern.is_match(&body))
-        || regex(r"(?i)\b(?:this|that|the)\s+(?:bug|incident|issue|reproduction)\b").is_match(&body)
+        || pattern!(r"(?i)\b(?:this|that|the)\s+(?:bug|incident|issue|reproduction)\b")
+            .is_match(&body)
 }
 
 /// Explicit global scope grammar. Missing repository identity never implies
@@ -591,7 +600,7 @@ pub fn has_explicit_global_scope(text: &str) -> bool {
 }
 
 fn is_non_completed_decision(text: &str) -> bool {
-    regex(r"(?i)\b(?:asked|whether|unclear|not\s+decided|still\s+open|hypothetical|scenario|example|i\s+think|i\s+believe|not\s+verified|have\s+not\s+verified|perhaps|maybe|possibly|probably|did\s+not|didn't)\b")
+    pattern!(r"(?i)\b(?:asked|whether|unclear|not\s+decided|still\s+open|hypothetical|scenario|example|i\s+think|i\s+believe|not\s+verified|have\s+not\s+verified|perhaps|maybe|possibly|probably|did\s+not|didn't)\b")
         .is_match(text)
 }
 
@@ -746,7 +755,7 @@ fn propose_from_sentence(
     // replacement preference ("Actually, that is wrong: use a 45 second …").
     if is_correction_lead(text) {
         let body = directive_body(text);
-        if regex(r"(?i)^use\s+.+").is_match(&body) && !is_one_off(text) {
+        if pattern!(r"(?i)^use\s+.+").is_match(&body) && !is_one_off(text) {
             return Some(make_proposal(
                 "user_preference",
                 &body,
@@ -793,9 +802,9 @@ fn is_imperative_preference(text: &str) -> bool {
         .chars()
         .find(|character| character.is_alphabetic())
         .is_some_and(|character| character.is_uppercase());
-    let starts_please = regex(r"(?i)^please\b").is_match(&body);
-    let remediation = regex(r"(?i)\b(?:instead|rather)\b").is_match(&body)
-        || regex(r"(?i)^use\b").is_match(&body);
+    let starts_please = pattern!(r"(?i)^please\b").is_match(&body);
+    let remediation = pattern!(r"(?i)\b(?:instead|rather)\b").is_match(&body)
+        || pattern!(r"(?i)^use\b").is_match(&body);
     (starts_upper || starts_please || !remediation) && IMPERATIVE.is_match(&body)
 }
 
@@ -829,8 +838,8 @@ fn embedded_prohibition(sentence: &str) -> Option<(String, String)> {
 /// Remediation phrasing that restates a prohibition rather than adding a rule.
 fn is_remediation(sentence: &str) -> bool {
     let body = directive_body(sentence);
-    regex(r"(?i)\b(?:instead|rather)\b").is_match(&body)
-        || regex(r"(?i)^use\b").is_match(body.trim())
+    pattern!(r"(?i)\b(?:instead|rather)\b").is_match(&body)
+        || pattern!(r"(?i)^use\b").is_match(body.trim())
 }
 
 /// Split `"... and then push them up to main"` into policy and one-off parts.
@@ -863,7 +872,7 @@ fn is_correction_lead(text: &str) -> bool {
 /// A decision sentence that reverses an earlier choice ("the decision
 /// changed", "no longer", "instead") supersedes the prior proposition.
 fn is_decision_reversal(text: &str) -> bool {
-    regex(r"(?i)\b(?:decision\s+changed|no\s+longer|instead|reconsidered|switched\s+to|changed\s+to)\b")
+    pattern!(r"(?i)\b(?:decision\s+changed|no\s+longer|instead|reconsidered|switched\s+to|changed\s+to)\b")
         .is_match(text)
 }
 
@@ -905,6 +914,45 @@ fn decision_context(sentence: &str) -> Option<String> {
         .and_then(|captures| captures.get(1).map(|value| value.as_str().to_string()))
 }
 
+/// Wrappers a host or Lore itself adds around text the user did not write.
+/// Mirrors `lib/memory/retention-sanitizer.mjs`.
+const INJECTED_TAGS: &str = "hindsight_memories|relevant_memories|lore_context|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|system-reminder|INSTRUCTIONS|environment_context|user_instructions";
+
+/// Remove host-injected context, so instruction files, recalled memories and
+/// command expansions are never learned as the user's own statements.
+fn strip_injected_context(text: &str) -> std::borrow::Cow<'_, str> {
+    static OPEN: LazyLock<Regex> =
+        LazyLock::new(|| regex(&format!(r"(?i)<({INJECTED_TAGS})\b[^>]*>")));
+    static AGENTS_HEADING: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"(?m)^# AGENTS\.md instructions for .+$"));
+    if !text.contains('<') && !text.contains("# AGENTS.md") {
+        return text.into();
+    }
+    // ASCII lowercasing keeps byte offsets aligned with the original text.
+    let lowered = text.to_ascii_lowercase();
+    let mut kept = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut position = 0;
+    while let Some(captures) = OPEN.captures_at(text, position) {
+        let (Some(open), Some(tag)) = (captures.get(0), captures.get(1)) else {
+            break;
+        };
+        let close = format!("</{}>", tag.as_str().to_ascii_lowercase());
+        match lowered[open.end()..].find(&close) {
+            Some(offset) => {
+                kept.push_str(&text[copied..open.start()]);
+                kept.push('\n');
+                copied = open.end() + offset + close.len();
+                position = copied;
+            }
+            // An unclosed tag is ordinary text.
+            None => position = open.end(),
+        }
+    }
+    kept.push_str(&text[copied..]);
+    AGENTS_HEADING.replace_all(&kept, "").into_owned().into()
+}
+
 pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResult {
     static TRANSCRIPT: LazyLock<Regex> = LazyLock::new(|| {
         regex(
@@ -926,8 +974,10 @@ pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResul
             result.skipped += 1;
             continue;
         }
+        let stripped = strip_injected_context(&turn.text);
+        let evidence = stripped.as_ref();
         if turn.role == "assistant" {
-            for sentence in split_sentences(&turn.text) {
+            for sentence in split_sentences(evidence) {
                 if let Some(proposal) = extract_decision(&sentence, turn, repository) {
                     // A report of a decision already stated in this session is
                     // attribution, not a second proposition.
@@ -942,7 +992,7 @@ pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResul
             }
             continue;
         }
-        let text = turn.text.trim_start();
+        let text = evidence.trim_start();
         if turn.role != "user" || TRANSCRIPT.is_match(text) {
             result.skipped += 1;
             continue;
@@ -954,7 +1004,7 @@ pub fn extract(repository: Option<&str>, turns: &[TurnInput]) -> ExtractionResul
             || sentences
                 .first()
                 .is_some_and(|first| is_task_request(first));
-        let correction_lead = is_correction_lead(&turn.text);
+        let correction_lead = is_correction_lead(evidence);
         let mut last_rejection: Option<String> = None;
         let mut turn_has_proposal = false;
         for sentence in sentences {
@@ -1103,10 +1153,13 @@ fn best_retirement(
     content: &str,
     scope: &(String, Option<String>),
 ) -> Option<String> {
+    let own_topic = normalize(content).to_lowercase();
     proposals
         .iter()
         .filter(|proposal| {
-            proposal.kind == kind
+            // Repeating a proposition confirms it; it must not retire itself.
+            proposal.topic_key != own_topic
+                && proposal.kind == kind
                 && proposal.scope == scope.0
                 && proposal.repository == scope.1
                 && proposal.retires.is_empty()
@@ -1441,6 +1494,46 @@ mod tests {
         assert_eq!(
             memory_id_for(&first.proposals[0]),
             memory_id_for(&second.proposals[0])
+        );
+    }
+
+    #[test]
+    fn injected_context_is_not_learned_as_user_guidance() {
+        let injected = turn(
+            "user",
+            "# AGENTS.md instructions for /work\n<INSTRUCTIONS>\nAlways use tabs for indentation.\n</INSTRUCTIONS>\n<system-reminder>Never commit to main.</system-reminder>\nI prefer small commits.",
+        );
+        let result = extract(Some("o/r"), &[injected]);
+        let contents: Vec<&str> = result
+            .proposals
+            .iter()
+            .map(|proposal| proposal.content.as_str())
+            .collect();
+        assert_eq!(contents, ["I prefer small commits."]);
+    }
+
+    #[test]
+    fn an_unclosed_wrapper_name_keeps_the_text() {
+        let text = "The <system-reminder> tag is é unclosed.";
+        assert_eq!(strip_injected_context(text), text);
+    }
+
+    #[test]
+    fn repeating_a_preference_in_a_correction_does_not_retire_it() {
+        let result = extract(
+            Some("o/r"),
+            &[
+                turn("user", "I prefer bounded queues."),
+                turn("user", "No, I prefer bounded queues."),
+            ],
+        );
+        assert!(
+            result
+                .proposals
+                .iter()
+                .all(|proposal| !proposal.retires.contains(&proposal.topic_key)),
+            "{:?}",
+            result.proposals
         );
     }
 }

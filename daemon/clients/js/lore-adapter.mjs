@@ -42,6 +42,7 @@ function unwrap(outcome) {
     error.reason = body?.error?.reason ?? "UNKNOWN";
     // Only the daemon sets this; transport failures leave it undefined.
     error.retryable = body?.error?.retryable;
+    error.statusCode = outcome.statusCode;
     throw error;
   }
   return body.result;

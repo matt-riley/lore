@@ -591,7 +591,7 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
     if bytes.len() < 20 {
         return None;
     }
-    let date = &text[0..10];
+    let date = text.get(0..10)?;
     let separator = bytes.get(10)?;
     if !matches!(separator, b'T' | b' ') {
         return None;

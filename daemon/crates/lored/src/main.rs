@@ -114,6 +114,9 @@ struct State {
     unavailable_reason: Option<String>,
     generation: AtomicU32,
     config_path: Option<PathBuf>,
+    /// Command-line path overrides, which a reload must resolve the config with.
+    data_dir_override: Option<PathBuf>,
+    socket_override: Option<PathBuf>,
     maintenance: Arc<ResolvedMaintenance>,
     analysis: Arc<Option<ResolvedAnalysis>>,
     chat_lane: Arc<Semaphore>,
@@ -214,6 +217,11 @@ async fn main() -> Result<()> {
     let analysis_config =
         ResolvedAnalysis::load(config.config_path.as_deref()).map_err(to_anyhow)?;
     if background {
+        // The store lock is held, so any run still open belongs to a daemon
+        // that died part-way through it.
+        store
+            .maintenance_close_orphans(now_ms())
+            .map_err(to_anyhow)?;
         maintenance::spawn(
             Arc::clone(&store),
             maintenance_config.clone(),
@@ -240,6 +248,8 @@ async fn main() -> Result<()> {
         unavailable_reason,
         generation: AtomicU32::new(generation),
         config_path: config.config_path.clone(),
+        data_dir_override: args.data_dir.clone(),
+        socket_override: args.socket.clone(),
         maintenance: Arc::new(maintenance_config),
         analysis: Arc::new(analysis_config.enabled.then_some(analysis_config)),
         chat_lane: Arc::new(Semaphore::new(1)),
@@ -253,7 +263,16 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted.context("accept")?;
+                let (stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // An aborted peer or exhausted descriptors must not end
+                        // the daemon; pause so a persistent error cannot spin.
+                        eprintln!("[lored] accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let state = Arc::clone(&state);
                 tokio::spawn(async move { serve(stream, state).await });
             }
@@ -683,9 +702,6 @@ impl Drop for ClientGuard {
     }
 }
 
-/// Admission for one blocking store call. The returned permit must move into
-/// the closure: a deadline drops the awaiting future, but the closure keeps
-/// running, and its capacity must stay accounted for until it actually exits.
 /// Holds one keyed admin request for its duration. The key is released when the
 /// request returns, however it returns.
 struct KeyLease {
@@ -716,6 +732,9 @@ impl Drop for KeyLease {
     }
 }
 
+/// Admission for one blocking store call. The returned permit must move into
+/// the closure: a deadline drops the awaiting future, but the closure keeps
+/// running, and its capacity must stay accounted for until it actually exits.
 #[allow(
     clippy::result_large_err,
     reason = "the error arm is the refusal response the route returns as-is"
@@ -863,7 +882,16 @@ async fn handle_status(raw: &[u8], state: &Arc<State>, fallback_id: Option<Strin
             Some(identity) => store.embedding_counts(identity, now)?,
             None => EmbeddingCounts::default(),
         };
-        Ok::<_, CoreError>((status, counts))
+        let sources = sources::source_summary(&store).unwrap_or(protocol::SourceStatusCounts {
+            discovered: 0,
+            caught_up: 0,
+            growing: 0,
+            unavailable: 0,
+            ambiguous: 0,
+            failed: 0,
+            skipped: 0,
+        });
+        Ok::<_, CoreError>((status, counts, sources))
     });
     let budget = Duration::from_millis(
         envelope
@@ -890,7 +918,7 @@ async fn handle_status(raw: &[u8], state: &Arc<State>, fallback_id: Option<Strin
             Some(&store_id),
         ),
         Ok(Ok(Err(error))) => core_response(error, &request_id, &store_id),
-        Ok(Ok(Ok((status, counts)))) => {
+        Ok(Ok(Ok((status, counts, sources)))) => {
             let live_embedding = state.live_embedding.lock().expect("live embedding").clone();
             let capabilities = advertised_capabilities(state);
             json(
@@ -903,7 +931,7 @@ async fn handle_status(raw: &[u8], state: &Arc<State>, fallback_id: Option<Strin
                         api_major: API_MAJOR,
                         api_minor: API_MINOR,
                         daemon_version: env!("CARGO_PKG_VERSION").to_string(),
-                        schema_version: 10,
+                        schema_version: status.schema_version as u32,
                         store_id: state.store_id.clone(),
                         process_instance_id: state.process_instance_id.clone(),
                         uptime_ms: state.started.elapsed().as_millis() as u64,
@@ -951,17 +979,7 @@ async fn handle_status(raw: &[u8], state: &Arc<State>, fallback_id: Option<Strin
                             oldest_pending_ms: counts.oldest_pending_ms,
                             last_error: state.worker_state.last_error(),
                         },
-                        sources: sources::source_summary(&state.store).unwrap_or(
-                            protocol::SourceStatusCounts {
-                                discovered: 0,
-                                caught_up: 0,
-                                growing: 0,
-                                unavailable: 0,
-                                ambiguous: 0,
-                                failed: 0,
-                                skipped: 0,
-                            },
-                        ),
+                        sources,
                     },
                 },
             )
@@ -1646,7 +1664,19 @@ async fn handle_admin(
                                 "run-status requires runId",
                             )
                         })?;
-                        store.run_status(&run_id, None, params.limit.unwrap_or(50))
+                        let cursor = params
+                            .cursor
+                            .as_deref()
+                            .map(|cursor| {
+                                cursor.parse::<i64>().map_err(|_| {
+                                    CoreError::invalid(
+                                        "INVALID_CURSOR",
+                                        "cursor must be a nextCursor from run-status",
+                                    )
+                                })
+                            })
+                            .transpose()?;
+                        store.run_status(&run_id, cursor, params.limit.unwrap_or(50))
                     }
                     "onboard" => {
                         let input = OnboardInput {
@@ -1708,7 +1738,7 @@ async fn handle_admin(
                                     outcome.failed,
                                     outcome.needs_attention,
                                     Some(outcome.detail.clone()),
-                                    now,
+                                    now_ms(),
                                 )?;
                                 Ok(serde_json::json!({
                                     "runId": run_id,
@@ -2584,7 +2614,11 @@ async fn handle_config_reload(raw: &[u8], state: &Arc<State>, fallback_id: Optio
             Some(&store_id),
         );
     };
-    let fresh = match ResolvedConfig::load(Some(&config_path), None, None) {
+    let fresh = match ResolvedConfig::load(
+        Some(&config_path),
+        state.data_dir_override.as_deref(),
+        state.socket_override.as_deref(),
+    ) {
         Ok(config) => config,
         Err(error) => return core_response(error, &request_id, &store_id),
     };
@@ -3165,23 +3199,22 @@ async fn analysis_synthesis(
     if text.chars().count() > 4_096 {
         return Err("EVIDENCE_CHECK_FAILED".to_string());
     }
-    let known: std::collections::HashSet<&str> = represented.iter().map(String::as_str).collect();
-    let mut token = String::new();
-    for character in text.chars() {
-        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
-            token.push(character);
-            continue;
-        }
-        if !token.is_empty() {
-            if (token.starts_with("mem_") || token.matches('-').count() == 4)
-                && !known.contains(token.as_str())
-            {
-                return Err("EVIDENCE_CHECK_FAILED".to_string());
-            }
-            token.clear();
-        }
+    if cites_unknown_memory(&text, represented) {
+        return Err("EVIDENCE_CHECK_FAILED".to_string());
     }
     Ok(text)
+}
+
+/// Whether the text names something shaped like a memory id that is not among
+/// the `represented` ones.
+fn cites_unknown_memory(text: &str, represented: &[String]) -> bool {
+    text.split(|character: char| {
+        !(character.is_ascii_alphanumeric() || character == '_' || character == '-')
+    })
+    .any(|token| {
+        (token.starts_with("mem_") || token.matches('-').count() == 4)
+            && !represented.iter().any(|known| known == token)
+    })
 }
 
 /// Optional fail-open rerank of the topical recall section. Any provider
@@ -3193,17 +3226,17 @@ async fn apply_rerank(
     mut value: Value,
     budget: std::time::Duration,
 ) -> Value {
-    if budget.is_zero() {
-        value["diagnostics"]["rerank"] =
-            serde_json::json!({ "applied": false, "reason": "BUDGET_EXHAUSTED" });
-        return value;
-    }
     let Some(config) = (*state.analysis)
         .as_ref()
         .filter(|analysis| analysis.rerank)
     else {
         return value;
     };
+    if budget.is_zero() {
+        value["diagnostics"]["rerank"] =
+            serde_json::json!({ "applied": false, "reason": "BUDGET_EXHAUSTED" });
+        return value;
+    }
     let topical_index = value["sections"].as_array().and_then(|sections| {
         sections
             .iter()
@@ -3317,7 +3350,8 @@ async fn apply_rerank(
             order.push(id.to_string());
         }
     }
-    for (id, _) in &candidates {
+    // Memories the model left out, or was never shown, keep their fused order.
+    for id in &topical_ids {
         if !order.iter().any(|existing| existing == id) {
             order.push(id.clone());
         }
@@ -3344,7 +3378,9 @@ async fn apply_rerank(
     {
         section["text"] = Value::String(text);
         section["memoryIds"] = serde_json::json!(order[..included.min(order.len())]);
-        section["omitted"] = serde_json::json!(omitted);
+        // Recall may already have left memories out before the rerank.
+        let earlier = section["omitted"].as_u64().unwrap_or(0) as usize;
+        section["omitted"] = serde_json::json!(earlier + omitted);
     }
     if let Some(records) = value["records"].as_array_mut() {
         let mandatory: Vec<Value> = records
@@ -3378,6 +3414,15 @@ async fn apply_rerank(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_synthesis_cannot_cite_an_unknown_memory_even_as_its_last_word() {
+        let known = vec!["mem_known".to_string()];
+        assert!(!cites_unknown_memory("Use pnpm (mem_known).", &known));
+        assert!(!cites_unknown_memory("Ends with mem_known", &known));
+        assert!(cites_unknown_memory("See mem_other for more.", &known));
+        assert!(cites_unknown_memory("Ends with mem_other", &known));
+    }
     use hyper::body::Body;
 
     #[test]

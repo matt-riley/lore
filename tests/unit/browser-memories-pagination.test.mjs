@@ -207,3 +207,76 @@ test("load failures render an error state without blanking the rest of the dashb
   assert.match(html, /database is locked/);
   assert.notEqual(elements.get("view-overview").innerHTML, "");
 });
+
+test("a slow earlier answer does not replace the page asked for last", async () => {
+  const { elements, document, history } = createBrowserTestEnvironment({ elementIds: MEMORY_ELEMENT_IDS });
+  const app = createMemoryFetch({ total: 60, rowsForPage: (page) => memoryRows(25, (page - 1) * 25) });
+  let hold = false;
+  let release;
+  const fetchImpl = async (requestPath) => {
+    if (hold && requestPath.startsWith("/api/memories?")) {
+      hold = false;
+      await new Promise((resolve) => { release = resolve; });
+    }
+    return app.fetchImpl(requestPath);
+  };
+  await runApp(document, makeWindow(), fetchImpl, history);
+
+  hold = true;
+  const slow = elements.get("mem-next").onclick();
+  elements.get("mem-filter-query").value = "postgres";
+  await elements.get("mem-apply").onclick();
+  assert.match(elements.get("view-memories").innerHTML, /page 1 of 3/);
+  elements.get("view-memories").innerHTML = "newest answer";
+  release();
+  await slow;
+  assert.equal(elements.get("view-memories").innerHTML, "newest answer");
+});
+
+test("a failed refresh leaves the drill-down alone", async () => {
+  const { elements, document, history } = createBrowserTestEnvironment({ elementIds: MEMORY_ELEMENT_IDS });
+  let failing = false;
+  let refresh;
+  const app = createMemoryFetch({
+    failuresFor: (requestPath) => failing && requestPath === "/api/overview" ? errorResponse(500, "database is locked") : null,
+  });
+  await runApp(document, makeWindow(), app.fetchImpl, history, (callback) => { refresh = callback; return 1; });
+  elements.get("view-drilldown").innerHTML = "open record";
+
+  failing = true;
+  refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(elements.get("view-overview").innerHTML, /database is locked/);
+  assert.equal(elements.get("view-drilldown").innerHTML, "open record");
+});
+
+test("a slow failed drill-down does not replace the record opened after it", async () => {
+  const { elements, document, history } = createBrowserTestEnvironment({ elementIds: MEMORY_ELEMENT_IDS });
+  const app = createMemoryFetch();
+  const window = makeWindow();
+  let failFirst;
+  const fetchImpl = async (requestPath) => {
+    if (requestPath.startsWith("/api/drilldown?") && requestPath.includes("id=first")) {
+      await new Promise((resolve) => { failFirst = resolve; });
+      return errorResponse(500, "database is locked");
+    }
+    if (requestPath.startsWith("/api/drilldown?")) return response({ data: { entityType: "memory" } });
+    return app.fetchImpl(requestPath);
+  };
+  await runApp(document, window, fetchImpl, history);
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const open = async (id) => {
+    window.location.hash = `#drilldown?entity=memory&id=${id}`;
+    window.listeners.get("hashchange")();
+    await settle();
+  };
+
+  await open("first");
+  await open("second");
+  elements.get("view-drilldown").innerHTML = "second record";
+  const status = elements.get("status-pill").textContent;
+  failFirst();
+  await settle();
+  assert.equal(elements.get("view-drilldown").innerHTML, "second record");
+  assert.equal(elements.get("status-pill").textContent, status);
+});

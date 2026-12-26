@@ -30,6 +30,10 @@ function writeFragmented(value) {
 if (mode === "fail-start") {
   process.exit(1);
 }
+if (mode === "fail-start-once" && onceState && !existsSync(onceState)) {
+  writeFileSync(onceState, "used\n");
+  process.exit(1);
+}
 
 function handleLine(line) {
   let request;

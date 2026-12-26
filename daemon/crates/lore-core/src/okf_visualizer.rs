@@ -234,20 +234,13 @@ pub fn visualize_okf(bundle_dir: &Path, out: &Path, name: Option<&str>) -> CoreR
     for file in &files {
         concepts.push(read_concept(&root, file)?);
     }
+    // Links name documents, and a document's id may come from its front matter,
+    // so the lookup pairs each file with the concept read from it.
     let by_document: BTreeMap<String, String> = files
         .iter()
-        .filter_map(|file| {
+        .zip(&concepts)
+        .filter_map(|(file, concept)| {
             let normalized = normalize_relative(file.strip_prefix(&root).ok()?)?;
-            Some((normalized, file.clone()))
-        })
-        .filter_map(|(normalized, _)| {
-            let concept = concepts.iter().find(|concept| {
-                concept.id
-                    == normalized
-                        .trim_end_matches(".md")
-                        .trim_end_matches(".markdown")
-                    || concept.id == normalized
-            })?;
             Some((normalized, concept.id.clone()))
         })
         .collect();

@@ -131,7 +131,9 @@ async fn onboard_is_idempotent_and_updates_in_place() {
     assert_eq!(code, 200, "{recall}");
     let context = recall["result"]["context"].as_str().unwrap_or("");
     assert!(context.contains("playful"), "{context}");
-    assert!(!context.contains("collaborative"), "{context}");
+    assert!(!context.contains("collaborative voice"), "{context}");
+    // Preferences the update did not mention stay, as they do in v1.
+    assert!(context.contains("Warmth: warm."), "{context}");
 
     let (_, invalid) = call(
         &daemon.socket,

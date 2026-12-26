@@ -16,10 +16,10 @@ use lore_core::config::ResolvedConfig;
 use lore_core::error::CoreError;
 use lore_core::extraction::{RULE_VERSION, TurnInput, extract};
 use lore_core::ingestion::{
-    CAPTURE_PER_ROOT, PENDING_PER_SWEEP, SweepReport, capture_source, discover_page,
+    CAPTURE_PER_ROOT, PENDING_PER_SWEEP, SweepReport, capture_source, discover_page, is_unchanged,
     register_hinted_source, root_for,
 };
-use lore_core::store::{SourceFilter, SourceRow, Store};
+use lore_core::store::{GENERATION_TOO_LARGE, SourceFilter, SourceRow, Store};
 
 use super::{
     Resp, State, core_response, disabled_response, fail_response, json, now_ms, parse_route,
@@ -135,7 +135,7 @@ pub fn extract_pending(store: &Store, limit: usize, now: i64) -> ExtractionSweep
             EXTRACTION_RECORD_LIMIT + 1,
         ) {
             Ok(records) if records.len() > EXTRACTION_RECORD_LIMIT => {
-                let _ = store.fail_extraction(&claim, "GENERATION_TOO_LARGE", now);
+                let _ = store.fail_extraction(&claim, GENERATION_TOO_LARGE, now);
                 report.failed += 1;
                 continue;
             }
@@ -286,7 +286,11 @@ fn run_sweep_locked(store: &Store, config: &ResolvedConfig, now: i64) -> SweepRe
             };
         report.roots += 1;
         report.discovered += registered.len();
-        for row in registered.iter().take(CAPTURE_PER_ROOT) {
+        for row in registered
+            .iter()
+            .filter(|row| !is_unchanged(store, root, row))
+            .take(CAPTURE_PER_ROOT)
+        {
             let capture = capture_source(store, sources, row, now);
             report.captured += 1;
             if capture.state == "unavailable" || capture.state == "ambiguous" {
@@ -638,11 +642,10 @@ pub async fn handle_hint(raw: &[u8], state: &Arc<State>, fallback_id: Option<Str
     };
     // A hint coalesces per source and event ID: repeated deliveries of the
     // same event are accepted without work.
-    let event_key = format!("hint:{}", envelope.params.event_id);
-    if let Ok(Some((_, stored))) =
-        state
-            .store
-            .lookup_receipt_json(&client_id, "sources.event", &event_key)
+    let event_key = format!("hint:{}:{}", row.source_id, envelope.params.event_id);
+    if let Ok(Some(_)) = state
+        .store
+        .lookup_receipt_json(&client_id, "sources.event", &event_key)
     {
         let result = SourceHintResult {
             source_id: row.source_id.clone(),
@@ -650,7 +653,6 @@ pub async fn handle_hint(raw: &[u8], state: &Arc<State>, fallback_id: Option<Str
             accepted: true,
             coalesced: true,
         };
-        let _ = stored;
         return json(
             StatusCode::OK,
             &OkEnvelope {

@@ -126,8 +126,8 @@ export function createAppRunner() {
     "URLSearchParams",
     appSource,
   );
-  return (document, window, fetch, history) =>
-    runApp(document, window, fetch, history, () => 1, URLSearchParams);
+  return (document, window, fetch, history, setInterval = () => 1) =>
+    runApp(document, window, fetch, history, setInterval, URLSearchParams);
 }
 
 function buildDefaultFetchResponses(overrides) {

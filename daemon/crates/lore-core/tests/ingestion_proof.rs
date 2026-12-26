@@ -950,3 +950,107 @@ fn a_hint_is_checked_against_the_identifying_record_not_the_first_line() {
     .expect("matching hint registers");
     assert_eq!(row.native_session_id.as_deref(), Some("actual-session"));
 }
+
+#[test]
+fn an_upgraded_parser_leaves_older_captures_alone_and_reads_new_evidence() {
+    use lore_core::ingestion::is_unchanged;
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path(), "claude", None);
+    let store = Store::open(&config).expect("open");
+    let path = write(dir.path(), "session.jsonl", CLAUDE);
+    let row = register(&store, &config, &path, None);
+    let first = capture(&store, &config, &row, lore_core::now_ms() + 1_000);
+    let connection = rusqlite::Connection::open(&config.store_path).expect("open store");
+    connection
+        .execute_batch(
+            "UPDATE sources SET parser_version = '1', \
+             parser_state = json_remove(parser_state, '$.links'); \
+             UPDATE source_records SET text = 'older reading';",
+        )
+        .expect("age the capture");
+    let stored = || {
+        let row = store
+            .source_by_id(&row.source_id)
+            .expect("get")
+            .expect("row");
+        let records = store
+            .source_records(&row.source_id, &row.generation, 100)
+            .expect("records");
+        (row, records)
+    };
+    let (aged, before) = stored();
+    assert!(is_unchanged(&store, &config.sources.roots[0], &aged));
+    capture(&store, &config, &aged, lore_core::now_ms() + 2_000);
+    let (aged, after) = stored();
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().all(|record| record.text == "older reading"));
+
+    let mut file = std::fs::File::options()
+        .append(true)
+        .open(&path)
+        .expect("open");
+    writeln!(
+        file,
+        r#"{{"type":"user","uuid":"later","parentUuid":"never-seen","sessionId":"s","message":{{"content":"new evidence"}}}}"#
+    )
+    .expect("append");
+    let second = capture(&store, &config, &aged, lore_core::now_ms() + 3_000);
+    assert_eq!(second.generation, first.generation);
+    let (row, records) = stored();
+    assert_eq!(records.len(), before.len() + 1);
+    assert!(records.iter().any(|record| record.text == "new evidence"));
+    for old in &before {
+        assert!(records.iter().any(|record| {
+            record.evidence_key == old.evidence_key
+                && record.text == old.text
+                && record.completeness == old.completeness
+        }));
+    }
+    assert_eq!(
+        row.parser_version, "1",
+        "the older capture stays identifiable"
+    );
+}
+
+#[test]
+fn a_sweep_skips_a_source_only_while_nothing_about_it_changed() {
+    use lore_core::ingestion::is_unchanged;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path(), "pi", None);
+    let root = &config.sources.roots[0];
+    let store = Store::open(&config).expect("open");
+    let path = write(dir.path(), "session.jsonl", PI);
+    let row = register(&store, &config, &path, Some("pi-golden-1"));
+    assert!(!is_unchanged(&store, root, &row), "not captured yet");
+    capture(&store, &config, &row, lore_core::now_ms() + 1_000);
+    let row = store
+        .source_by_id(&row.source_id)
+        .expect("get")
+        .expect("row");
+    assert!(is_unchanged(&store, root, &row));
+    // A rewrite of the same length still counts as a change.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open");
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .expect("touch");
+    assert!(!is_unchanged(&store, root, &row));
+}
+
+#[cfg(unix)]
+#[test]
+fn one_unreadable_folder_does_not_hide_the_other_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path(), "pi", None);
+    let store = Store::open(&config).expect("open");
+    let closed = sources_dir(dir.path()).join("a-closed");
+    std::fs::create_dir(&closed).expect("folder");
+    write(dir.path(), "session.jsonl", PI);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let page = discover_page(&store, &config.sources.roots[0], None, 256, 1_000);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert_eq!(page.expect("discover").0.len(), 1);
+}

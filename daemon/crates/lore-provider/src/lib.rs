@@ -167,6 +167,25 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// Only the size cap is permanent. A connection that drops mid-body is as
+/// transient as one that never opened.
+fn body_error(error: Box<dyn std::error::Error + Send + Sync>) -> ProviderError {
+    if error.is::<http_body_util::LengthLimitError>() {
+        ProviderError::TooLarge
+    } else {
+        ProviderError::Transient(error.to_string())
+    }
+}
+
+/// The Host header, which carries any port other than the scheme's default.
+fn host_header(endpoint: &url::Url) -> String {
+    let host = endpoint.host_str().unwrap_or("127.0.0.1");
+    match endpoint.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingDatum>,
@@ -240,10 +259,7 @@ impl EmbeddingProvider {
         let request = Request::builder()
             .method("POST")
             .uri(self.request_uri())
-            .header(
-                hyper::header::HOST,
-                self.endpoint.host_str().unwrap_or("127.0.0.1"),
-            )
+            .header(hyper::header::HOST, host_header(&self.endpoint))
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body)))
             .map_err(|error| ProviderError::Malformed(error.to_string()))?;
@@ -268,7 +284,7 @@ impl EmbeddingProvider {
             let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
                 .collect()
                 .await
-                .map_err(|_| ProviderError::TooLarge)?;
+                .map_err(body_error)?;
             let bytes = collected.to_bytes();
             classify_status(status.as_u16(), &bytes)?;
             let parsed: EmbeddingResponse = serde_json::from_slice(&bytes)
@@ -449,7 +465,7 @@ impl ChatProvider {
         let mut builder = Request::builder()
             .method("POST")
             .uri(uri)
-            .header(hyper::header::HOST, host)
+            .header(hyper::header::HOST, host_header(&self.endpoint))
             .header(hyper::header::CONTENT_TYPE, "application/json");
         if let Some(api_key) = &self.api_key {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {api_key}"));
@@ -477,7 +493,7 @@ impl ChatProvider {
             let collected = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
                 .collect()
                 .await
-                .map_err(|_| ProviderError::TooLarge)?;
+                .map_err(body_error)?;
             let bytes = collected.to_bytes();
             classify_status(status.as_u16(), &bytes)?;
             let parsed: serde_json::Value = serde_json::from_slice(&bytes)
@@ -537,6 +553,20 @@ mod tests {
         let endpoint = "http://[::1]:12434/v1";
         let provider = provider(endpoint);
         assert_eq!(provider.request_uri(), "http://[::1]:12434/v1/embeddings");
+    }
+
+    #[test]
+    fn the_host_header_names_a_non_default_port() {
+        let header = |endpoint: &str| host_header(&url::Url::parse(endpoint).expect("url"));
+        assert_eq!(header("http://127.0.0.1:11434/v1"), "127.0.0.1:11434");
+        assert_eq!(header("http://[::1]:11434/v1"), "[::1]:11434");
+        assert_eq!(header("http://localhost/v1"), "localhost");
+    }
+
+    #[test]
+    fn a_connection_lost_mid_response_can_be_retried() {
+        let lost = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(body_error(Box::new(lost)).retryable());
     }
 
     #[test]

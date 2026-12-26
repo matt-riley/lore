@@ -44,6 +44,23 @@ struct Slot {
     waiters: Arc<AtomicUsize>,
 }
 
+/// Ends one in-flight inference. It runs when the leader finishes and also when
+/// its request is dropped at a deadline, so the key never stays claimed and the
+/// waiters always wake.
+struct Leader<'a> {
+    inflight: &'a Mutex<HashMap<String, Slot>>,
+    key: &'a str,
+    fallback: Option<String>,
+}
+
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.inflight.lock().expect("inflight").remove(self.key) {
+            let _ = slot.sender.send(self.fallback.take());
+        }
+    }
+}
+
 /// Result of one query-vector lookup.
 pub struct QueryOutcome {
     pub vector: Option<Vec<f32>>,
@@ -216,13 +233,17 @@ impl Semantics {
                 }
             }
             None => {
+                let mut leader = Leader {
+                    inflight: &self.inflight,
+                    key,
+                    fallback: Some("QUERY_TIMEOUT".to_string()),
+                };
                 let (vector, fallback) = self.infer(query, budget_ms).await;
                 if let Some(vector) = &vector {
                     self.cache_put(key, vector.clone());
                 }
-                if let Some(slot) = self.inflight.lock().expect("inflight").remove(key) {
-                    let _ = slot.sender.send(fallback.clone());
-                }
+                leader.fallback = fallback.clone();
+                drop(leader);
                 QueryOutcome {
                     vector,
                     cache: "miss",
@@ -307,6 +328,27 @@ impl Semantics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_leader_releases_its_key_and_wakes_its_waiters() {
+        let semantics = Semantics::new(None, None, 0.5, 0);
+        let (sender, receiver) = watch::channel(None);
+        semantics.inflight.lock().expect("inflight").insert(
+            "key".to_string(),
+            Slot {
+                sender,
+                receiver: receiver.clone(),
+                waiters: Arc::new(AtomicUsize::new(1)),
+            },
+        );
+        drop(Leader {
+            inflight: &semantics.inflight,
+            key: "key",
+            fallback: Some("QUERY_TIMEOUT".to_string()),
+        });
+        assert!(semantics.inflight.lock().expect("inflight").is_empty());
+        assert!(receiver.has_changed().unwrap_or(true));
+    }
 
     #[test]
     fn allowance_reserves_final_work_and_caps_at_100ms() {

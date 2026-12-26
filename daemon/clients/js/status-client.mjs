@@ -38,6 +38,9 @@ export function request(socketPath, path, params = {}, options = {}) {
         response.on("data", (chunk) => {
           body += chunk;
         });
+        // A daemon that dies mid-reply fails the response, not the request.
+        // Without this listener the promise would never settle.
+        response.on("error", reject);
         response.on("end", () => resolve({ statusCode: response.statusCode, body }));
       },
     );

@@ -481,16 +481,29 @@ function gotoMemoriesPage(delta) {
   return loadMemories();
 }
 
+// Only the newest request may render: a slow earlier answer must not replace
+// the page or record the user asked for since.
+let memoriesRequest = 0;
+let drilldownRequest = 0;
+
 async function loadMemories() {
+  memoriesRequest += 1;
+  const request = memoriesRequest;
   try {
     const [filtersResponse, memoriesResponse] = await Promise.all([
       fetchJson("/api/memories/filters"),
       fetchJson(`/api/memories?${new URLSearchParams(state.memoriesFilters).toString()}`),
     ]);
+    if (request !== memoriesRequest) {
+      return;
+    }
     state.memoriesPageCount = memoryPageCount(memoriesResponse.data);
     views.memories.innerHTML = `${renderMemoriesFilters(filtersResponse.data)}${renderMemoriesTable(memoriesResponse.data, state.memoriesFilters.query)}`;
     applyMemoriesFilterControls();
   } catch (error) {
+    if (request !== memoriesRequest) {
+      return;
+    }
     const message = error instanceof Error ? error.message : String(error);
     views.memories.innerHTML = renderMemoriesError(`Memories could not be loaded: ${message}`);
   }
@@ -1295,7 +1308,20 @@ function activateTab(tabName) {
 }
 
 async function loadDrilldown(entity, id, { activate = true } = {}) {
-  const response = await fetchJson(`/api/drilldown?${new URLSearchParams({ entity, id }).toString()}`);
+  drilldownRequest += 1;
+  const request = drilldownRequest;
+  let response;
+  try {
+    response = await fetchJson(`/api/drilldown?${new URLSearchParams({ entity, id }).toString()}`);
+  } catch (error) {
+    if (request !== drilldownRequest) {
+      return;
+    }
+    throw error;
+  }
+  if (request !== drilldownRequest) {
+    return;
+  }
   state.drilldown = {
     entity,
     id,
@@ -1316,6 +1342,7 @@ async function loadDrilldown(entity, id, { activate = true } = {}) {
 async function syncDrilldownFromHash({ activateIfPresent = false } = {}) {
   const route = parseDrilldownHash();
   if (!route) {
+    drilldownRequest += 1;
     renderDrilldownEmpty();
     return;
   }
@@ -1340,6 +1367,7 @@ async function navigateToDrilldown(entity, id) {
 }
 
 function clearDrilldownSelection() {
+  drilldownRequest += 1;
   history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
   renderDrilldownEmpty();
   activateTab("overview");
@@ -1364,8 +1392,11 @@ async function refreshAll() {
   } catch (error) {
     setStatus(`error: ${error.message}`, false);
     const message = `<p class="row-muted">${escapeHtml(error.message)}</p>`;
-    Object.values(views).forEach((view) => {
-      view.innerHTML = message;
+    // The next refresh does not redraw the drill-down, so leave it as it is.
+    Object.entries(views).forEach(([name, view]) => {
+      if (name !== "drilldown") {
+        view.innerHTML = message;
+      }
     });
   }
 }

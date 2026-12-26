@@ -14,6 +14,8 @@ use crate::semantics::Semantics;
 /// Breaker pause before retrying after consecutive transient failures.
 pub const BREAKER_THRESHOLD: u32 = 3;
 const RECONCILE_EVERY: Duration = Duration::from_secs(30);
+/// Longest sleep while paused. A resume request notifies, which ends it early.
+const PAUSED_WAIT: Duration = Duration::from_secs(30);
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 const LEASE_MS: i64 = 60_000;
 const RENEW_EVERY: Duration = Duration::from_secs(5);
@@ -106,8 +108,9 @@ pub fn spawn(
                 continue;
             };
             if let Some(until) = pause_until {
-                if Instant::now() < until {
-                    wait(&notify, Duration::from_millis(500)).await;
+                let left = until.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    wait(&notify, left.min(PAUSED_WAIT)).await;
                     continue;
                 }
                 pause_until = None;
@@ -118,6 +121,8 @@ pub fn spawn(
                 let store_for = Arc::clone(&store);
                 let identity_for = identity.clone();
                 let result = tokio::task::spawn_blocking(move || {
+                    // A daemon that died mid-job leaves it running; its lease has expired.
+                    store_for.reap_expired_jobs(now_ms())?;
                     let cursor = store_for.reconciliation_cursor()?;
                     store_for.reconcile_page(&identity_for, cursor.as_deref(), 256, now_ms())
                 })

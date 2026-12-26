@@ -12,7 +12,6 @@ use serde_json::json;
 use crate::error::CoreResult;
 use crate::store::Store;
 
-const MAX_RECORDS: usize = 200;
 const MAX_EXTRACTED: usize = 12;
 const MAX_CONTENT_BYTES: usize = 4 * 1024;
 
@@ -68,7 +67,7 @@ fn truncate_content(mut text: String) -> String {
     text
 }
 
-fn significance_of(user_turns: usize, extracted: usize) -> &'static str {
+fn significance_of(user_turns: i64, extracted: i64) -> &'static str {
     if extracted >= 5 || user_turns >= 8 {
         "significant"
     } else if extracted >= 2 || user_turns >= 4 {
@@ -161,31 +160,19 @@ impl Store {
             // Read through the open transaction: taking a reader here would
             // invert the lock order (writer held, reader wanted) and can wedge
             // the daemon behind a busy reader.
-            let records = crate::store::source::read_source_records(
-                &transaction,
-                &candidate.source_id,
-                &candidate.generation,
-                MAX_RECORDS,
-            )?;
-            if records.is_empty() {
+            let (records, user_turns, assistant_turns, tool_records): (i64, i64, i64, i64) =
+                transaction.query_row(
+                    "SELECT COUNT(*), \
+                     COUNT(*) FILTER (WHERE role = 'user' OR kind = 'user_turn'), \
+                     COUNT(*) FILTER (WHERE role = 'assistant' OR kind = 'assistant_turn'), \
+                     COUNT(*) FILTER (WHERE kind = 'tool') \
+                     FROM source_records WHERE source_id = ?1 AND generation = ?2",
+                    params![candidate.source_id, candidate.generation],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            if records == 0 {
                 continue;
             }
-            let user_turns = records
-                .iter()
-                .filter(|record| {
-                    record.role.as_deref() == Some("user") || record.kind == "user_turn"
-                })
-                .count();
-            let assistant_turns = records
-                .iter()
-                .filter(|record| {
-                    record.role.as_deref() == Some("assistant") || record.kind == "assistant_turn"
-                })
-                .count();
-            let tool_records = records
-                .iter()
-                .filter(|record| record.kind == "tool")
-                .count();
 
             // Counts by kind only: a digest must never quote proposition
             // text, or a later forget would be resurrected through the
@@ -215,7 +202,7 @@ impl Store {
                 .clone()
                 .unwrap_or_else(|| candidate.source_id.clone());
             let day = date_key(candidate.started_ms);
-            let significance = significance_of(user_turns, extracted_total as usize);
+            let significance = significance_of(user_turns, extracted_total);
             let mut content = String::new();
             content.push_str(&format!(
                 "# Episode {day} — {} {session}\n\n",

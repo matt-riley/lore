@@ -11,6 +11,8 @@ use protocol::RequestMeta;
 use serde_json::{Value, json};
 
 const HOOK_BUDGET_MS: u64 = 190;
+/// Longest recall query the daemon accepts by default (`limits.maxQueryBytes`).
+const MAX_QUERY_BYTES: usize = 16 * 1024;
 
 /// Boundary line every Lore injection carries. Matches the JS adapters and the
 /// v1 envelope so the model reads the same framing from every host.
@@ -317,7 +319,9 @@ async fn run_within_budget(
     };
 
     let params = json!({
-        "query": prompt.chars().take(16 * 1024).collect::<String>(),
+        // The daemon's limit counts bytes, so a prompt in a multi-byte script must
+        // not be cut by characters.
+        "query": &prompt[..prompt.floor_char_boundary(MAX_QUERY_BYTES)],
         "repository": repository,
         "limit": 6
     });

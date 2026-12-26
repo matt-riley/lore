@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 
 import { runDoctorObservation } from "../../lib/maintenance/lore-doctor.mjs";
 import { applySetup, planSetup } from "../../lib/clients/setup.mjs";
+import { FTS5_AVAILABLE, withFixtureDb } from "../helpers/fixture-db.mjs";
 
 function createRuntime({
   maintenanceTaskStates = [],
@@ -312,6 +313,21 @@ describe("runDoctorObservation", () => {
       assert.equal(incident.severity, "warning");
     } finally {
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("counts a stall as soon as its window has passed, also within the same day", { skip: !FTS5_AVAILABLE && "FTS5 not in this Node build" }, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-26T12:00:00.000Z") });
+    const { db, config, cleanup } = await withFixtureDb();
+    try {
+      const insert = db.db.prepare("INSERT INTO deferred_extraction (session_id, repository, reason, status, queued_at, available_at) VALUES (?, 'r', 't', 'pending', ?, ?)");
+      for (const [id, at] of [["old", "2026-12-26T01:00:00.000Z"], ["new", "2026-12-26T11:00:00.000Z"]]) {
+        insert.run(id, at, at);
+      }
+      const report = runDoctorObservation({ runtime: { config, db, metrics: null }, dryRun: true });
+      assert.equal(report.signals.unansweredWorkStall.staleDeferredDueCount, 1);
+    } finally {
+      cleanup();
     }
   });
 });

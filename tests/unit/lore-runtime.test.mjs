@@ -51,6 +51,22 @@ describe("createLoreSession", () => {
     session.close();
   });
 
+  test("an explicit null repository does not fall back to the session repository", { skip: SKIP_NO_FTS5 }, async () => {
+    const { home, cleanup } = createTempHome({ configOverrides: { enabled: true } });
+    try {
+      const session = await createLoreSession({ client: "copilot", surface: "hook", cwd: home, config: enabledConfig(home), checkRuntime: passingRuntimeCheck() });
+      session.db.insertSemanticMemory({ type: "decision", content: "Use the zebracorn deployment pipeline.", scope: "repo", repository: "owner/private", confidence: 1 });
+      const prompt = "What did we decide about the zebracorn deployment pipeline?";
+      const known = await session.handleLifecycle("prompt", { prompt, repository: "owner/private" });
+      const unknown = await session.handleLifecycle("prompt", { prompt, repository: null });
+      assert.match(JSON.stringify(known), /Use the zebracorn/);
+      assert.doesNotMatch(JSON.stringify(unknown), /Use the zebracorn/);
+      session.close();
+    } finally {
+      cleanup();
+    }
+  });
+
   test("enabled Copilot sessions dispatch tools and slash verbs", { skip: SKIP_NO_FTS5 }, async () => {
     const { home, cleanup } = createTempHome({ configOverrides: { enabled: true } });
     try {

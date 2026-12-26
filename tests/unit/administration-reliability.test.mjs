@@ -445,6 +445,25 @@ test("complete Claude repair follows the last physical revision and ancestry ord
   assert.equal(revised.turns[0].assistant_response, "Latest a.");
 });
 
+test("complete Claude repair follows ancestry through records that are not turns", () => {
+  const record = (uuid, parentUuid, type, extra = {}) => ({ sessionId: "branch", uuid, parentUuid, type, ...extra });
+  const says = (role, content) => ({ message: { role, content } });
+  const records = [
+    record("u1", null, "user", says("user", "First question.")),
+    record("att", "u1", "attachment"),
+    record("a1", "att", "assistant", says("assistant", "First answer.")),
+    record("side", "a1", "user", { isSidechain: true, ...says("user", "Subagent prompt.") }),
+    record("boundary", null, "system", { logicalParentUuid: "a1" }),
+    record("sum", "boundary", "user", { isCompactSummary: true, ...says("user", "Summary of the conversation.") }),
+    record("meta", "sum", "user", { isMeta: true, ...says("user", "Meta note.") }),
+    record("u2", "meta", "user", says("user", "Second question.")),
+  ];
+  const parse = (values) => parseAdministrationTranscript(Buffer.from(values.map(JSON.stringify).join("\n") + "\n"), { client: "claude", sessionId: "branch", repository: repo, timestamp: "2026-01-01" });
+  assert.deepEqual(parse(records).turns.map((turn) => [turn.user_message, turn.assistant_response]), [["First question.", "First answer."], ["Second question.", ""]]);
+  // A parent that is really missing still means the source is incomplete.
+  assert.throws(() => parse(records.filter((value) => value.uuid !== "att")), /SOURCE_BRANCH_UNRESOLVED/);
+});
+
 test("complete repair rejects a replaced source with another known native session identity", () => {
   const parse = (client, values) => parseAdministrationTranscript(Buffer.from(values.map(JSON.stringify).join("\n") + "\n"), { client, sessionId: `${client}:expected`, repository: repo, timestamp: "2026-01-01" });
   assert.throws(() => parse("codex", [{ type: "session_meta", payload: { id: "other" } }, user("For this repository, prefer clear names.")]), /SOURCE_SESSION_MISMATCH/);

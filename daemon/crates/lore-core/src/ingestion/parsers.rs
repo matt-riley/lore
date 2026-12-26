@@ -4,15 +4,25 @@
 //! evidence. Parsers never read files, never see unapproved paths and never
 //! promote transcript text into memories; they only normalize.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::store::SourceRecord;
 
-/// Parser version included in source identity and evidence revisions. Bump
-/// when normalized output changes so affected sources are re-parsed.
-pub const PARSER_VERSION: &str = "1";
+/// Parser version stored with each source. Bump a client's version when its
+/// normalized output changes: a source captured under another version is
+/// re-parsed from the start as a new generation.
+pub fn parser_version(client: &str) -> &'static str {
+    match client {
+        // 2: non-text records keep the parent chain intact and tool results
+        // are no longer read as user turns.
+        "claude" => "2",
+        // 2: `USER_EXPLICIT` prompts are user turns; tool output is dropped.
+        "antigravity" => "2",
+        _ => "1",
+    }
+}
 
 /// One parser-state snapshot persisted with a checkpoint.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -30,6 +40,10 @@ pub struct ParserState {
     pub turn_cursor: Option<TurnCursor>,
     #[serde(default)]
     pub nodes: BTreeMap<String, NodeState>,
+    /// Recent records without evidence, mapped to their nearest ancestor that
+    /// has some. They sit between turns in the parent chain.
+    #[serde(default)]
+    pub links: VecDeque<(String, Option<String>)>,
     #[serde(default)]
     pub steps: BTreeMap<i64, StepState>,
 }
@@ -101,7 +115,7 @@ impl LineParser {
 
     /// Version of the parser that produced the current state.
     pub fn version(&self) -> &'static str {
-        PARSER_VERSION
+        parser_version(&self.client)
     }
 
     /// Parse one complete text record. The caller owns malformed-line
@@ -345,21 +359,19 @@ impl LineParser {
                 ..LineParse::default()
             };
         };
-        if value
-            .get("isMeta")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-        {
-            return LineParse {
-                skip: Some("ignored_record"),
-                ..LineParse::default()
-            };
-        }
+        let flagged = |name: &str| value.get(name).and_then(|value| value.as_bool()) == Some(true);
         let kind = value
             .get("type")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        if !matches!(kind, "user" | "assistant") {
+        // Subagent prompts and compaction summaries are written by the host, not
+        // the user, but they still carry the parent chain.
+        if flagged("isMeta")
+            || flagged("isSidechain")
+            || flagged("isCompactSummary")
+            || !matches!(kind, "user" | "assistant")
+        {
+            self.link_claude_record(&value, uuid);
             return LineParse {
                 skip: Some("ignored_record"),
                 ..LineParse::default()
@@ -391,27 +403,19 @@ impl LineParser {
         let message = value.get("message").cloned().unwrap_or_default();
         let text = block_text(message.get("content"));
         if text.trim().is_empty() {
+            self.link_claude_record(value, uuid);
             out.skip = Some("ignored_record");
             return out;
         }
-        let parent = value
-            .get("parentUuid")
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
+        let parent = self.claude_parent(value);
+        // Nodes are never removed and keep their first order, so the next
+        // order follows from the count.
         let order = self
             .state
             .nodes
             .get(uuid)
             .map(|node| node.order)
-            .unwrap_or_else(|| {
-                self.state
-                    .nodes
-                    .values()
-                    .map(|node| node.order)
-                    .max()
-                    .unwrap_or(0)
-                    + 1
-            });
+            .unwrap_or(self.state.nodes.len() as i64 + 1);
         let key = self.evidence(&format!("{kind}:{uuid}:{seq}"));
         let prior = self.state.nodes.get(uuid).cloned();
         if let Some(prior) = &prior
@@ -429,8 +433,12 @@ impl LineParser {
                 active: true,
             },
         );
+        // Appending to the active leaf leaves every other node as it was.
+        let extends_leaf = prior.is_none() && parent.is_some() && parent == self.state.branch_leaf;
         self.state.branch_leaf = Some(uuid.to_string());
-        self.rebuild_claude_branch(&mut out);
+        if !extends_leaf {
+            self.rebuild_claude_branch(&mut out);
+        }
         out.records.push(SourceRecord {
             evidence_key: key.clone(),
             kind: if kind == "user" {
@@ -449,38 +457,79 @@ impl LineParser {
         out
     }
 
-    /// Mark every node off the active parent chain as abandoned. Bounded by
-    /// `MAX_BRANCH_NODES`; overflow leaves the oldest nodes unverified rather
-    /// than guessing a chronology.
+    /// The nearest ancestor of a record that carries evidence. A parent that was
+    /// never seen is returned as is. A compaction boundary has no parent of its
+    /// own but names the turn it continues from.
+    fn claude_parent(&self, value: &serde_json::Value) -> Option<String> {
+        let parent = ["parentUuid", "logicalParentUuid"]
+            .into_iter()
+            .find_map(|name| value.get(name).and_then(|value| value.as_str()))?;
+        if self.state.nodes.contains_key(parent) {
+            return Some(parent.to_string());
+        }
+        // The parent is almost always the record just before this one.
+        match self
+            .state
+            .links
+            .iter()
+            .rev()
+            .find(|(uuid, _)| uuid == parent)
+        {
+            Some((_, ancestor)) => ancestor.clone(),
+            None => Some(parent.to_string()),
+        }
+    }
+
+    /// Remember where a record without evidence sits in the parent chain.
+    fn link_claude_record(&mut self, value: &serde_json::Value, uuid: &str) {
+        const MAX_LINKS: usize = 2_048;
+        let ancestor = self.claude_parent(value);
+        self.state.links.push_back((uuid.to_string(), ancestor));
+        if self.state.links.len() > MAX_LINKS {
+            self.state.links.pop_front();
+        }
+    }
+
+    /// Mark nodes off the active parent chain as abandoned and nodes that
+    /// returned to it as complete. When the chain cannot be followed to its
+    /// root, because a parent was never seen or `MAX_BRANCH_NODES` was reached,
+    /// nodes older than that point keep their state rather than being guessed.
     fn rebuild_claude_branch(&mut self, out: &mut LineParse) {
         const MAX_BRANCH_NODES: usize = 4_096;
         let mut active = std::collections::HashSet::new();
         let mut cursor = self.state.branch_leaf.clone();
-        let mut guard = 0usize;
+        let mut oldest_known = i64::MAX;
+        let mut reached_root = true;
         while let Some(uuid) = cursor {
-            if !active.insert(uuid.clone()) || guard >= MAX_BRANCH_NODES {
+            let Some(node) = self.state.nodes.get(&uuid) else {
+                reached_root = false;
+                break;
+            };
+            if active.len() >= MAX_BRANCH_NODES {
+                reached_root = false;
                 break;
             }
-            guard += 1;
-            cursor = self
-                .state
-                .nodes
-                .get(&uuid)
-                .and_then(|node| node.parent.clone());
+            oldest_known = oldest_known.min(node.order);
+            cursor = node.parent.clone();
+            if !active.insert(uuid) {
+                break;
+            }
         }
-        let overflow = self.state.nodes.len() > MAX_BRANCH_NODES;
         for (uuid, node) in self.state.nodes.iter_mut() {
             let should_be_active = active.contains(uuid);
-            if !should_be_active && node.active {
-                node.active = false;
-                out.corrections.push((node.key.clone(), "abandoned".into()));
+            if should_be_active == node.active
+                || (!should_be_active && !reached_root && node.order < oldest_known)
+            {
+                continue;
             }
-            if should_be_active {
-                node.active = true;
-            }
-        }
-        if overflow {
-            out.skip = Some("branch_overflow");
+            node.active = should_be_active;
+            let completeness = if should_be_active {
+                "complete"
+            } else {
+                "abandoned"
+            };
+            out.corrections
+                .push((node.key.clone(), completeness.into()));
         }
     }
 
@@ -501,20 +550,38 @@ impl LineParser {
             .get("source")
             .and_then(|value| value.as_str())
             .unwrap_or("");
-        let text = block_text(value.get("content"));
-        if text.trim().is_empty() {
+        let kind = value
+            .get("type")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let done = value
+            .get("status")
+            .and_then(|value| value.as_str())
+            .is_none_or(|status| status == "DONE");
+        // Only the user's own prompt and the model's reply are turns; every
+        // other step is tool output, and an unfinished step is revised later.
+        let role = match (source, kind) {
+            _ if !done => None,
+            ("USER" | "HUMAN" | "USER_EXPLICIT", "USER_INPUT") => Some("user"),
+            ("MODEL", "PLANNER_RESPONSE") => Some("assistant"),
+            _ => None,
+        };
+        let mut text = block_text(value.get("content"));
+        if role == Some("user")
+            && let Some((_, request)) = text.split_once("<USER_REQUEST>")
+            && let Some((request, _)) = request.split_once("</USER_REQUEST>")
+        {
+            // The prompt is wrapped, followed by settings and expansions.
+            text = request.trim().to_string();
+        }
+        let Some(role) = role.filter(|_| !text.trim().is_empty()) else {
             return LineParse {
                 skip: Some("ignored_record"),
                 ..LineParse::default()
             };
-        }
+        };
         let seq = self.next_seq();
         let mut out = LineParse::default();
-        let role = if source == "USER" || source == "HUMAN" {
-            "user"
-        } else {
-            "assistant"
-        };
         if role == "user" {
             self.state.turn_index += 1;
             let key = self.evidence(&format!("user:{step_index}"));
@@ -582,6 +649,10 @@ fn block_text(content: Option<&serde_json::Value>) -> String {
         Some(serde_json::Value::Array(blocks)) => {
             let mut parts = Vec::new();
             for block in blocks {
+                // Tool output travels in a user message but is not user text.
+                if block.get("type").and_then(|value| value.as_str()) == Some("tool_result") {
+                    continue;
+                }
                 if let Some(text) = block.get("text").and_then(|value| value.as_str())
                     && block.get("type").and_then(|value| value.as_str()) != Some("toolCall")
                 {
@@ -638,6 +709,8 @@ pub fn matches_client(client: &str, line: &str) -> bool {
                     value.get("type").and_then(|value| value.as_str()),
                     Some("user") | Some("assistant")
                 )
+                // A subagent transcript names its parent session but is not it.
+                && value.get("isSidechain").and_then(|value| value.as_bool()) != Some(true)
         }
         "antigravity" => value
             .get("step_index")
@@ -721,5 +794,106 @@ mod tests {
             .parse(r#"{"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","content":"hi"}"#);
         assert_eq!(reply.records[0].turn_index, Some(1));
         assert_eq!(reply.records[0].kind, "assistant_turn");
+    }
+
+    fn claude(lines: &[&str]) -> (LineParser, std::collections::HashMap<String, String>) {
+        let mut parser = LineParser::new("claude", "s1", ParserState::default());
+        let mut state = std::collections::HashMap::new();
+        for line in lines {
+            let parsed = parser.parse(line);
+            for record in parsed.records {
+                state.insert(record.evidence_key, (record.text, record.completeness));
+            }
+            for (key, completeness) in parsed.corrections {
+                if let Some(entry) = state.get_mut(&key) {
+                    entry.1 = completeness;
+                }
+            }
+        }
+        (parser, state.into_values().collect())
+    }
+
+    #[test]
+    fn claude_tool_use_keeps_earlier_turns_and_drops_tool_output() {
+        let (_, turns) = claude(&[
+            r#"{"type":"user","uuid":"a","parentUuid":null,"message":{"content":"first ask"}}"#,
+            r#"{"type":"attachment","uuid":"x","parentUuid":"a"}"#,
+            r#"{"type":"assistant","uuid":"b","parentUuid":"x","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","uuid":"c","parentUuid":"b","message":{"content":[{"type":"tool_result","content":"Always use the output"}]}}"#,
+            r#"{"type":"assistant","uuid":"d","parentUuid":"c","message":{"content":[{"type":"text","text":"reply"}]}}"#,
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"e","parentUuid":null,"logicalParentUuid":"d"}"#,
+            r#"{"type":"user","isCompactSummary":true,"uuid":"f","parentUuid":"e","message":{"content":"summary"}}"#,
+            r#"{"type":"user","isSidechain":true,"uuid":"s","parentUuid":null,"message":{"content":"subagent prompt"}}"#,
+            r#"{"type":"user","uuid":"g","parentUuid":"f","message":{"content":"second ask"}}"#,
+        ]);
+        let mut found: Vec<(&str, &str)> = turns
+            .iter()
+            .map(|(text, completeness)| (text.as_str(), completeness.as_str()))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                ("first ask", "complete"),
+                ("reply", "complete"),
+                ("second ask", "complete"),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_returning_to_a_branch_restores_its_evidence() {
+        let (_, turns) = claude(&[
+            r#"{"type":"user","uuid":"a","message":{"content":"root"}}"#,
+            r#"{"type":"assistant","uuid":"b","parentUuid":"a","message":{"content":"main"}}"#,
+            r#"{"type":"assistant","uuid":"c","parentUuid":"a","message":{"content":"side"}}"#,
+            r#"{"type":"user","uuid":"d","parentUuid":"b","message":{"content":"back"}}"#,
+        ]);
+        assert_eq!(turns["main"], "complete");
+        assert_eq!(turns["side"], "abandoned");
+    }
+
+    #[test]
+    fn claude_unknown_parent_does_not_abandon_older_turns() {
+        let (_, turns) = claude(&[
+            r#"{"type":"user","uuid":"a","message":{"content":"old"}}"#,
+            r#"{"type":"user","uuid":"b","parentUuid":"never-seen","message":{"content":"new"}}"#,
+        ]);
+        assert_eq!(turns["old"], "complete");
+    }
+
+    #[test]
+    fn claude_long_sessions_keep_their_oldest_turns() {
+        let lines: Vec<String> = (0..4_200)
+            .map(|index| {
+                let parent = match index {
+                    0 => "null".to_string(),
+                    // The last record forks, which forces a full rebuild.
+                    4_199 => "\"u4197\"".to_string(),
+                    _ => format!("\"u{}\"", index - 1),
+                };
+                format!(
+                    r#"{{"type":"user","uuid":"u{index}","parentUuid":{parent},"message":{{"content":"turn {index}"}}}}"#
+                )
+            })
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (_, turns) = claude(&lines);
+        assert_eq!(turns["turn 0"], "complete");
+        assert_eq!(turns["turn 4198"], "abandoned");
+    }
+
+    #[test]
+    fn antigravity_reads_the_explicit_prompt_and_ignores_tool_steps() {
+        let mut parser = LineParser::new("antigravity", "export", ParserState::default());
+        let prompt = parser.parse(r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>Remember SQLite</USER_REQUEST><ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"}"#);
+        assert_eq!(prompt.records[0].kind, "user_turn");
+        assert_eq!(prompt.records[0].text, "Remember SQLite");
+        for ignored in [
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","content":"partial"}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"tool output"}"#,
+        ] {
+            assert!(parser.parse(ignored).records.is_empty());
+        }
     }
 }

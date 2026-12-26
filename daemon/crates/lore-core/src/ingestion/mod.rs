@@ -234,6 +234,40 @@ pub fn capture_source(
     report
 }
 
+/// Whether a sweep can skip a source: fully captured by the current parser under
+/// its current approval, and not written to since. Capturing it again would only
+/// rewrite its checkpoint. The pending queue still rechecks every source in turn.
+pub fn is_unchanged(store: &Store, root: &ResolvedSourceRoot, row: &SourceRow) -> bool {
+    if row.state != "caught_up"
+        || row.client == "copilot"
+        || row.offset != row.observed_size
+        || row.parser_version != parsers::parser_version(&row.client)
+        || !root.pi_workspaces.is_empty()
+    {
+        return false;
+    }
+    let approved = row
+        .repository
+        .as_deref()
+        .filter(|_| row.repository_verified);
+    if store.approved_repository(row, None) != approved {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(&row.canonical_path) else {
+        return false;
+    };
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis() as i64);
+    metadata.is_file()
+        && metadata.len() as i64 == row.observed_size
+        && modified_ms
+            .zip(row.last_progress_ms)
+            .is_some_and(|(modified, captured)| modified < captured)
+}
+
 fn capture_jsonl(
     store: &Store,
     sources: &ResolvedSources,
@@ -290,11 +324,15 @@ fn capture_jsonl(
     let anchored = observed_size >= row.offset
         && row.prefix_hash == prior_prefix
         && row.boundary_hash == boundary_hash;
+    // An unchanged file captured by an older parser is read again from the
+    // start. Its generation stays, so its digest and dates do too.
+    let reparse = anchored && row.parser_version != parsers::parser_version(&row.client);
+    let resumed = anchored && !reparse;
     let (generation, generation_seq, offset, prefix_hash, _) = if anchored {
         (
             row.generation.clone(),
             row.generation_seq,
-            row.offset,
+            if reparse { 0 } else { row.offset },
             prefix_hash,
             boundary_hash,
         )
@@ -332,7 +370,13 @@ fn capture_jsonl(
     let mut parser = LineParser::new(
         &row.client,
         &path_identity(row, path),
-        parser_state(row, store),
+        // Parsing from the first record carries nothing over from the previous
+        // position or branches.
+        if resumed {
+            parser_state(row, store)
+        } else {
+            ParserState::default()
+        },
     );
     let mut records: Vec<SourceRecord> = Vec::new();
     let mut corrections: HashMap<String, String> = HashMap::new();
@@ -389,11 +433,12 @@ fn capture_jsonl(
         boundary_hash: hash_boundary(&mut file, consumed_to).ok().flatten(),
         parser_version: parser.version().to_string(),
         state: state.to_string(),
-        skipped_records: row.skipped_records + skipped,
+        skipped_records: skipped + if resumed { row.skipped_records } else { 0 },
         pending_bytes: pending,
         last_error: None,
         records,
         retire: (!anchored).then(|| (row.generation.clone(), "superseded".into())),
+        replace_records: reparse,
         now_ms,
         parser_state,
         corrections,
@@ -471,7 +516,8 @@ fn session_turn_page(
         return Ok(None);
     }
     let mut statement = connection.prepare_cached(
-        "SELECT turn_index, user_message, assistant_response, timestamp FROM turns \
+        "SELECT turn_index, COALESCE(user_message, ''), COALESCE(assistant_response, ''), \
+         COALESCE(timestamp, '') FROM turns \
          WHERE session_id = ?1 AND turn_index > ?2 ORDER BY turn_index ASC LIMIT ?3",
     )?;
     let page = statement
@@ -509,6 +555,14 @@ fn capture_copilot(store: &Store, path: &Path, row: &SourceRow, now_ms: i64) -> 
     let connection = match open_readonly(path) {
         Ok(connection) => connection,
         Err(error) => {
+            let _ = store.mark_source_state(
+                &row.source_id,
+                "retry_wait",
+                Some(&error.code),
+                None,
+                row.pending_bytes,
+                now_ms,
+            );
             report.state = "retry_wait".into();
             report.reason = Some(error.code.clone());
             return report;
@@ -703,6 +757,7 @@ fn capture_copilot(store: &Store, path: &Path, row: &SourceRow, now_ms: i64) -> 
         last_error: None,
         records,
         retire: None,
+        replace_records: false,
         now_ms,
         parser_state,
         corrections: HashMap::new(),
@@ -769,7 +824,14 @@ fn collect_candidate_files(
     let mut queue: Vec<(PathBuf, usize)> = vec![(directory.to_path_buf(), 0)];
     let mut visited = 0usize;
     while let Some((dir, depth)) = queue.pop() {
-        let mut children: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(listing) => listing,
+            // A project folder can vanish or be unreadable; only the root itself
+            // decides whether the source root is available.
+            Err(_) if depth > 0 => continue,
+            Err(error) => return Err(error),
+        };
+        let mut children: Vec<PathBuf> = listing
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| !path.is_symlink())
@@ -870,7 +932,8 @@ fn register_discovered(
         // Hosts write bookkeeping records before the first turn (Claude Code
         // starts files with queue-operation lines), so scan a bounded window
         // for the record that identifies the client and session.
-        let Some(header) = identity_line(&root.client, &canonical)? else {
+        // One unreadable file must not hide the rest of the root.
+        let Ok(Some(header)) = identity_line(&root.client, &canonical) else {
             return Ok(None);
         };
         (
@@ -894,7 +957,7 @@ fn register_discovered(
         repository.as_deref(),
         repository.is_some(),
         &Uuid::new_v4().to_string(),
-        parsers::PARSER_VERSION,
+        parsers::parser_version(&root.client),
         now_ms,
     )?;
     Ok(Some(row))
@@ -1011,7 +1074,7 @@ pub fn register_hinted_source(
         repository.as_deref(),
         root.repository.is_some(),
         &Uuid::new_v4().to_string(),
-        parsers::PARSER_VERSION,
+        parsers::parser_version(&root.client),
         now_ms,
     )?;
     Ok(row)

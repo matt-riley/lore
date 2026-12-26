@@ -568,7 +568,7 @@ impl Store {
         let fts_missing: Vec<String> = {
             let mut statement = connection.prepare(
                 "SELECT m.id FROM memories m WHERE m.forgotten = 0 AND m.superseded_by IS NULL \
-                 AND NOT EXISTS (SELECT 1 FROM memory_fts WHERE memory_fts.memory_id = m.id) \
+                 AND m.id NOT IN (SELECT memory_id FROM memory_fts) \
                  ORDER BY m.id ASC LIMIT 200",
             )?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -790,7 +790,8 @@ impl Store {
         let mut stale_intents = 0i64;
         let mut vectors_removed = 0i64;
         let mut unresolved: Vec<Value> = Vec::new();
-        for candidate in &selected {
+        // Items share one index across finding types: the index is their key.
+        for (index, candidate) in (0i64..).zip(&selected) {
             let kind = candidate["type"].as_str().unwrap_or_default();
             let Some(memory_id) = candidate["memoryId"].as_str().map(str::to_string) else {
                 unresolved.push(json!({ "id": candidate["id"], "reason": "MALFORMED_CANDIDATE" }));
@@ -810,21 +811,26 @@ impl Store {
                             .push(json!({ "id": candidate["id"], "reason": "ALREADY_REPAIRED" }));
                         continue;
                     }
-                    let (content, kind): (String, String) = transaction
+                    let (content, kind, tags): (String, String, String) = transaction
                         .query_row(
-                            "SELECT content, kind FROM memories WHERE id = ?1",
+                            "SELECT content, kind, tags_json FROM memories WHERE id = ?1",
                             params![memory_id],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
                         .map_err(|_| CoreError::not_found("MEMORY_NOT_FOUND", "memory vanished"))?;
                     transaction.execute(
-                        "INSERT INTO memory_fts (content, kind, tags, memory_id) VALUES (?1, ?2, '', ?3)",
-                        params![content, kind, memory_id],
+                        "INSERT INTO memory_fts (content, kind, tags, memory_id) VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            content,
+                            kind,
+                            crate::store::parse_tags(&tags).join(" "),
+                            memory_id
+                        ],
                     )?;
                     Store::add_run_item(
                         &transaction,
                         &run_id,
-                        fts_rows,
+                        index,
                         &memory_id,
                         "repaired",
                         Some("fts_gap"),
@@ -863,7 +869,7 @@ impl Store {
                     Store::add_run_item(
                         &transaction,
                         &run_id,
-                        stale_intents,
+                        index,
                         &memory_id,
                         "repaired",
                         Some(kind),
@@ -886,7 +892,7 @@ impl Store {
                     Store::add_run_item(
                         &transaction,
                         &run_id,
-                        vectors_removed - 1,
+                        index,
                         &memory_id,
                         "repaired",
                         Some("vector_stale"),

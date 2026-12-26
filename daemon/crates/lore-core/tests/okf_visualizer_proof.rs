@@ -44,6 +44,30 @@ fn export_renders_an_offline_artifact_with_links_and_backlinks() {
 }
 
 #[test]
+fn links_resolve_when_front_matter_sets_its_own_id() {
+    let dir = tempfile::tempdir().expect("dir");
+    let bundle = dir.path().join("bundle");
+    std::fs::create_dir_all(&bundle).expect("mkdir");
+    std::fs::write(bundle.join("index.md"), "# Ids\n").expect("index");
+    std::fs::write(
+        bundle.join("one.md"),
+        "---\nid: concept-1\ntitle: One\n---\n\nSee [two](two.md).\n",
+    )
+    .expect("one");
+    std::fs::write(
+        bundle.join("two.md"),
+        "---\nid: concept-2\ntitle: Two\n---\n\nBody.\n",
+    )
+    .expect("two");
+
+    let out = dir.path().join("viz.html");
+    let report = visualize_okf(&bundle, &out, None).expect("visualize");
+    assert_eq!(report["edges"], 1);
+    let html = std::fs::read_to_string(&out).expect("html");
+    assert!(html.contains("Backlinks: concept-1"));
+}
+
+#[test]
 fn export_escapes_content_and_the_embedded_json_block() {
     let dir = tempfile::tempdir().expect("dir");
     let bundle = dir.path().join("bundle");

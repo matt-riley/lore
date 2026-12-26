@@ -98,6 +98,9 @@ pub struct CaptureCommit {
     pub parser_state: String,
     /// `(generation, disposition)` retired by this commit, if any.
     pub retire: Option<(String, String)>,
+    /// Drop the generation's stored records first: this commit re-reads the
+    /// source from its first byte.
+    pub replace_records: bool,
     pub now_ms: i64,
 }
 
@@ -447,6 +450,13 @@ impl Store {
             params![commit.source_id, commit.generation, commit.now_ms],
         )?;
 
+        if commit.replace_records {
+            transaction.execute(
+                "DELETE FROM source_records WHERE source_id = ?1 AND generation = ?2",
+                params![commit.source_id, commit.generation],
+            )?;
+        }
+
         let mut inserted = 0usize;
         let mut updated = 0usize;
         {
@@ -568,7 +578,7 @@ impl Store {
              attempts = 0, next_attempt_ms = NULL, terminal_reason = NULL, updated_ms = ?4, \
              lease_token = NULL, lease_owner = NULL, lease_expires_ms = NULL \
              WHERE ?5",
-            params![commit.source_id, commit.generation, commit.offset, commit.now_ms, evidence_changed || scope_changed],
+            params![commit.source_id, commit.generation, commit.offset, commit.now_ms, evidence_changed || scope_changed || commit.replace_records],
         )?;
 
         transaction.commit()?;

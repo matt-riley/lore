@@ -824,6 +824,17 @@ fn unscoped_repo_rows_import_as_global_on_request() {
                  VALUES ('mem-transferable', 'directive', 'Applies to every project.', 1.0, 'transferable', NULL, '', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{}');",
             )
             .expect("transferable row");
+        // A replaced row must not come back to life, and a suppression that was
+        // itself superseded no longer hides its memory.
+        connection
+            .execute_batch(
+                "INSERT INTO semantic_memory (id, type, content, confidence, scope, repository, tags, created_at, updated_at, superseded_by, metadata_json) \
+                 VALUES ('mem-replaced', 'note', 'Replaced wording.', 1.0, 'repo', NULL, '', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 'mem-unscoped', '{}'); \
+                 INSERT INTO memory_suppression (suppression_key, memory_id, scope, actor, reason, created_at, superseded_at) \
+                 VALUES ('retired', 'mem-unscoped', 'repo', 'test', 'undone', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z'), \
+                        ('no-memory', NULL, 'repo', 'test', 'by content', '2026-01-01T00:00:00.000Z', NULL);",
+            )
+            .expect("replaced row");
     }
 
     // The fixture has one repo-scoped row with no repository.

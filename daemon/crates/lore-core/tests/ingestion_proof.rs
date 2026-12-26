@@ -395,6 +395,7 @@ fn only_effective_corrections_invalidate_extraction_claims() {
         corrections: [(record.evidence_key, "abandoned".into())].into(),
         parser_state: "{}".into(),
         retire: None,
+        replace_records: false,
         now_ms: 2_200,
     };
     for (time, valid) in [(2_200, false), (2_300, true)] {
@@ -949,4 +950,85 @@ fn a_hint_is_checked_against_the_identifying_record_not_the_first_line() {
     )
     .expect("matching hint registers");
     assert_eq!(row.native_session_id.as_deref(), Some("actual-session"));
+}
+
+#[test]
+fn a_source_read_by_an_older_parser_is_read_again_in_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path(), "claude", None);
+    let store = Store::open(&config).expect("open");
+    let path = write(dir.path(), "session.jsonl", CLAUDE);
+    let row = register(&store, &config, &path, None);
+    let first = capture(&store, &config, &row, 2_000);
+    let expected = store
+        .source_records(&row.source_id, &first.generation, 100)
+        .expect("records")
+        .len();
+    let connection = rusqlite::Connection::open(&config.store_path).expect("open store");
+    connection
+        .execute_batch(
+            "UPDATE sources SET parser_version = '1', skipped_records = 7; \
+             UPDATE source_records SET text = 'stale reading';",
+        )
+        .expect("age the capture");
+    let row = store
+        .source_by_id(&row.source_id)
+        .expect("get")
+        .expect("row");
+    let second = capture(&store, &config, &row, 3_000);
+    assert_eq!(second.state, "caught_up");
+    assert_eq!(second.generation, first.generation);
+    let records = store
+        .source_records(&row.source_id, &second.generation, 100)
+        .expect("records");
+    assert_eq!(records.len(), expected);
+    assert!(records.iter().all(|record| record.text != "stale reading"));
+    let row = store
+        .source_by_id(&row.source_id)
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.skipped_records, 0);
+    assert_eq!(store.extraction_pending().expect("pending"), 1);
+}
+
+#[test]
+fn a_sweep_skips_a_source_only_while_nothing_about_it_changed() {
+    use lore_core::ingestion::is_unchanged;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path(), "pi", None);
+    let root = &config.sources.roots[0];
+    let store = Store::open(&config).expect("open");
+    let path = write(dir.path(), "session.jsonl", PI);
+    let row = register(&store, &config, &path, Some("pi-golden-1"));
+    assert!(!is_unchanged(&store, root, &row), "not captured yet");
+    capture(&store, &config, &row, lore_core::now_ms() + 1_000);
+    let row = store
+        .source_by_id(&row.source_id)
+        .expect("get")
+        .expect("row");
+    assert!(is_unchanged(&store, root, &row));
+    // A rewrite of the same length still counts as a change.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open");
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .expect("touch");
+    assert!(!is_unchanged(&store, root, &row));
+}
+
+#[cfg(unix)]
+#[test]
+fn one_unreadable_folder_does_not_hide_the_other_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path(), "pi", None);
+    let store = Store::open(&config).expect("open");
+    let closed = sources_dir(dir.path()).join("a-closed");
+    std::fs::create_dir(&closed).expect("folder");
+    write(dir.path(), "session.jsonl", PI);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let page = discover_page(&store, &config.sources.roots[0], None, 256, 1_000);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert_eq!(page.expect("discover").0.len(), 1);
 }

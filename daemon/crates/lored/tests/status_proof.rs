@@ -496,3 +496,41 @@ async fn a_reload_cannot_switch_embeddings_on_for_a_store_opened_without_them() 
     assert_eq!(reload.status_code, 412, "{}", reload.body);
     assert_eq!(reason(&reload.body), "EMBEDDING_RESTART_REQUIRED");
 }
+
+#[tokio::test]
+async fn a_reload_keeps_the_command_line_paths() {
+    // The config names other paths than the daemon was started with. Reloading it
+    // must not mistake its own overrides for a changed data directory or socket.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("override.sock");
+    let data = dir.path().join("override-data");
+    let mut config = support::Daemon::config_with(dir.path());
+    config["socketPath"] = serde_json::json!(dir.path().join("configured.sock"));
+    let mut daemon = support::Daemon::spawn(
+        dir,
+        &config,
+        &[
+            "--socket",
+            socket.to_str().expect("utf8"),
+            "--data-dir",
+            data.to_str().expect("utf8"),
+        ],
+    );
+    daemon.socket = socket;
+    daemon.wait_for_socket().await;
+    let status = lore::request(&daemon.socket, "/v2/status", meta(), serde_json::json!({}))
+        .await
+        .expect("status");
+    let body: serde_json::Value = serde_json::from_str(&status.body).expect("json");
+    let mut request = meta();
+    request.expected_store_id = body["storeId"].as_str().map(str::to_string);
+    let reload = lore::request(
+        &daemon.socket,
+        "/v2/config/reload",
+        request,
+        serde_json::json!({ "idempotencyKey": "reload-overrides" }),
+    )
+    .await
+    .expect("reload");
+    assert_eq!(reload.status_code, 200, "{}", reload.body);
+}

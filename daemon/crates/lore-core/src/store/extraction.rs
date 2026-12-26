@@ -31,6 +31,9 @@ pub struct ExtractionClaim {
     pub lease_token: String,
 }
 
+/// Failure reason for a generation with more records than one pass may read.
+pub const GENERATION_TOO_LARGE: &str = "GENERATION_TOO_LARGE";
+
 const RECEIPT_OP_EXTRACT: &str = "extraction.apply";
 
 impl Store {
@@ -146,10 +149,13 @@ impl Store {
                     rows.collect::<Result<_, _>>()?
                 };
                 for retired_id in retired_ids {
+                    // A retirement changes what recall returns, so it moves the
+                    // store revision even when nothing new is inserted.
+                    revision += 1;
                     transaction.execute(
-                        "UPDATE memories SET superseded_by = ?2, updated_ms = ?3, revision = revision + 1 \
+                        "UPDATE memories SET superseded_by = ?2, updated_ms = ?3, revision = ?4 \
                          WHERE id = ?1",
-                        params![retired_id, memory_id, now_ms],
+                        params![retired_id, memory_id, now_ms, revision],
                     )?;
                     transaction.execute(
                         "DELETE FROM memory_fts WHERE memory_id = ?1",
@@ -353,8 +359,15 @@ impl Store {
             .unwrap_or(0)
             + 1;
         let backoff = crate::store::jittered_backoff_ms(attempts, 1_000, 60_000, now_ms as u64);
+        // Reading an oversized generation again cannot succeed. It stays failed
+        // until new evidence or an explicit retry requeues it.
+        let state = if reason == GENERATION_TOO_LARGE {
+            "failed"
+        } else {
+            "retry_wait"
+        };
         let changed = connection.execute(
-            "UPDATE extraction_intents SET state = 'retry_wait', attempts = ?4, \
+            "UPDATE extraction_intents SET state = ?8, attempts = ?4, \
              next_attempt_ms = ?5, lease_token = NULL, lease_owner = NULL, lease_expires_ms = NULL, \
              updated_ms = ?6, terminal_reason = ?7 \
              WHERE source_id = ?1 AND generation = ?2 AND lease_token = ?3",
@@ -365,7 +378,8 @@ impl Store {
                 attempts,
                 now_ms + backoff,
                 now_ms,
-                reason
+                reason,
+                state
             ],
         )?;
         Ok(changed > 0)

@@ -24,6 +24,13 @@ pub struct ClaimedJob {
     pub lease_token: String,
 }
 
+/// Result of looking at the next runnable job.
+enum Claim {
+    Job(ClaimedJob),
+    Obsolete,
+    Empty,
+}
+
 /// Outcome of a completion attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompleteOutcome {
@@ -139,6 +146,12 @@ pub fn jittered_backoff_ms(attempt: i64, base_ms: i64, cap_ms: i64, seed: u64) -
     (mixed % ceiling as u64) as i64
 }
 
+/// Intents of memories that can still be embedded. An intent left behind by a
+/// superseded or expired memory is not outstanding work.
+const ELIGIBLE_INTENTS: &str = "FROM embedding_intents i JOIN memories m ON m.id = i.memory_id \
+     WHERE m.forgotten = 0 AND m.superseded_by IS NULL \
+     AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?1)";
+
 impl Store {
     /// Reconcile one bounded keyset page of eligible memories into intents
     /// and materialized jobs. Never resets terminal failures.
@@ -184,7 +197,11 @@ impl Store {
                      WHEN embedding_intents.state = 'failed' \
                        AND embedding_intents.desired_revision = excluded.desired_revision \
                        AND embedding_intents.model_identity = excluded.model_identity THEN 'failed' \
-                     ELSE 'pending' END",
+                     ELSE 'pending' END \
+                 WHERE embedding_intents.state NOT IN ('current', 'failed', 'pending') \
+                   OR embedding_intents.desired_revision <> excluded.desired_revision \
+                   OR embedding_intents.content_hash <> excluded.content_hash \
+                   OR embedding_intents.model_identity <> excluded.model_identity",
                 params![memory_id, revision, content_hash, identity, now_ms],
             )?;
             let inserted = transaction.execute(
@@ -209,7 +226,8 @@ impl Store {
         }
         let exhausted = rows.len() < page;
         transaction.execute(
-            "UPDATE store_metadata SET reconciliation_cursor = ?1 WHERE id = 1",
+            "UPDATE store_metadata SET reconciliation_cursor = ?1 \
+             WHERE id = 1 AND reconciliation_cursor IS NOT ?1",
             params![if exhausted { None } else { next_cursor.clone() }],
         )?;
         transaction.commit()?;
@@ -244,13 +262,24 @@ impl Store {
         Ok(requeued + failed + failed_intents)
     }
 
-    /// Claim one runnable job with a fresh lease token.
+    /// Claim one runnable job with a fresh lease token. Jobs whose memory moved
+    /// on are closed along the way, so `None` means no runnable job is left.
     pub fn claim_job(
         &self,
         owner: &str,
         now_ms: i64,
         lease_ms: i64,
     ) -> CoreResult<Option<ClaimedJob>> {
+        loop {
+            match self.claim_next_job(owner, now_ms, lease_ms)? {
+                Claim::Job(job) => return Ok(Some(job)),
+                Claim::Obsolete => {}
+                Claim::Empty => return Ok(None),
+            }
+        }
+    }
+
+    fn claim_next_job(&self, owner: &str, now_ms: i64, lease_ms: i64) -> CoreResult<Claim> {
         let mut connection = self.writer.lock().expect("writer lock");
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next: Option<(String, String, i64, String, i64)> = transaction
@@ -263,7 +292,7 @@ impl Store {
             )
             .optional()?;
         let Some((job_id, memory_id, revision, hash, attempts)) = next else {
-            return Ok(None);
+            return Ok(Claim::Empty);
         };
         let lease_token = Uuid::new_v4().to_string();
         let claimed = transaction.execute(
@@ -273,7 +302,7 @@ impl Store {
             params![lease_token, owner, now_ms + lease_ms, now_ms, job_id],
         )?;
         if claimed == 0 {
-            return Ok(None);
+            return Ok(Claim::Empty);
         }
         let content: Option<String> = transaction
             .query_row(
@@ -291,14 +320,14 @@ impl Store {
                 params![now_ms, job_id],
             )?;
             transaction.commit()?;
-            return Ok(None);
+            return Ok(Claim::Obsolete);
         };
         transaction.execute(
             "UPDATE embedding_intents SET state = 'running', updated_ms = ?1 WHERE memory_id = ?2",
             params![now_ms, memory_id],
         )?;
         transaction.commit()?;
-        Ok(Some(ClaimedJob {
+        Ok(Claim::Job(ClaimedJob {
             job_id,
             memory_id,
             target_revision: revision,
@@ -487,18 +516,24 @@ impl Store {
             |row| row.get(0),
         )?;
         let pending: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM embedding_intents WHERE state IN ('pending', 'queued', 'retry_wait', 'running')",
-            [],
+            &format!(
+                "SELECT COUNT(*) {ELIGIBLE_INTENTS} \
+                 AND i.state IN ('pending', 'queued', 'retry_wait', 'running')"
+            ),
+            params![now_ms],
             |row| row.get(0),
         )?;
         let failed: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM embedding_intents WHERE state = 'failed'",
-            [],
+            &format!("SELECT COUNT(*) {ELIGIBLE_INTENTS} AND i.state = 'failed'"),
+            params![now_ms],
             |row| row.get(0),
         )?;
         let oldest: Option<i64> = connection.query_row(
-            "SELECT MIN(updated_ms) FROM embedding_intents WHERE state IN ('pending', 'queued', 'retry_wait', 'running')",
-            [],
+            &format!(
+                "SELECT MIN(i.updated_ms) {ELIGIBLE_INTENTS} \
+                 AND i.state IN ('pending', 'queued', 'retry_wait', 'running')"
+            ),
+            params![now_ms],
             |row| row.get(0),
         )?;
         let count_state = |state: &str| -> CoreResult<i64> {

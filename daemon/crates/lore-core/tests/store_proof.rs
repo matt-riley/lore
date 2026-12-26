@@ -1536,3 +1536,222 @@ fn extraction_retry_settles_its_receipt_with_the_reset() {
     assert_eq!(hash, "hash");
     assert_eq!(response, format!(r#"{{"reset":{reset}}}"#));
 }
+
+fn plan(preview: &serde_json::Value) -> String {
+    preview["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string()
+}
+
+#[test]
+fn a_corrected_memory_is_still_found_by_its_tags() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open(dir.path());
+    let mut tagged = retain("tagged", "Original wording.", Scope::Global, None);
+    tagged.tags = vec!["zanzibar".to_string()];
+    let id = store
+        .retain("client", &tagged, 1_000)
+        .expect("retain")
+        .memory_id;
+    let correct = Some("Corrected wording.");
+    let preview = store
+        .correct_preview(&id, correct, None, None, None, None)
+        .expect("preview");
+    store
+        .correct_apply(
+            &id,
+            correct,
+            None,
+            None,
+            None,
+            None,
+            &plan(&preview),
+            None,
+            None,
+            2_000,
+        )
+        .expect("correct");
+    let context = store
+        .recall(&recall("zanzibar"), 5, 4_096, 3_000, None)
+        .expect("recall")
+        .context;
+    assert!(context.contains("Corrected wording."), "{context}");
+}
+
+#[test]
+fn a_correction_meets_the_same_limits_as_a_new_memory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open(dir.path());
+    let id = remember(&store, "target", "Original wording.");
+    let oversized = "x".repeat(Limits::default().max_content_bytes + 1);
+    for (content, kind, scope, reason) in [
+        (Some(oversized.as_str()), None, None, "CONTENT_TOO_LARGE"),
+        (Some("  "), None, None, "INVALID_CONTENT"),
+        (None, Some(""), None, "INVALID_TYPE"),
+        (None, None, Some("planet"), "INVALID_SCOPE"),
+    ] {
+        let error = store
+            .correct_preview(&id, content, kind, scope, Some("github.com/a/b"), None)
+            .expect_err("refused");
+        assert_eq!(error.reason, reason);
+    }
+}
+
+#[test]
+fn a_purge_plan_goes_stale_when_a_selected_memory_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open(dir.path());
+    let ids = vec![remember(&store, "target", "Purge me.")];
+    // Without the aggregates the plan must still bind to the exact rows.
+    let stale = plan(
+        &store
+            .purge_preview(&ids, None, false, None, false)
+            .expect("preview"),
+    );
+    let repo = Some("github.com/a/b");
+    let scope = store
+        .scope_override_preview(&ids, Some("repo"), repo, false)
+        .expect("scope preview");
+    store
+        .scope_override_apply(
+            &ids,
+            Some("repo"),
+            repo,
+            false,
+            &plan(&scope),
+            "test",
+            "moved",
+            2_000,
+        )
+        .expect("scope");
+    let error = store
+        .purge_apply(&ids, None, false, None, false, &stale, None, None, 3_000)
+        .expect_err("stale plan");
+    assert_eq!(error.reason, "PREVIEW_STALE");
+}
+
+#[test]
+fn purging_a_memory_held_by_hygiene_clears_its_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config_with(dir.path(), Limits::default());
+    let store = Store::open(&config).expect("open");
+    let id = remember(&store, "held", "Sensitive text.");
+    let connection = rusqlite::Connection::open(&config.store_path).expect("open store");
+    connection
+        .execute("UPDATE memories SET forgotten = 1 WHERE id = ?1", [&id])
+        .expect("hold");
+    let ids = vec![id.clone()];
+    let preview = store
+        .purge_preview(&ids, None, false, None, true)
+        .expect("preview");
+    store
+        .purge_apply(
+            &ids,
+            None,
+            false,
+            None,
+            true,
+            &plan(&preview),
+            None,
+            None,
+            2_000,
+        )
+        .expect("purge");
+    let content: String = connection
+        .query_row("SELECT content FROM memories WHERE id = ?1", [&id], |row| {
+            row.get(0)
+        })
+        .expect("row");
+    assert_eq!(content, "");
+}
+
+#[test]
+fn onboarding_one_preference_keeps_the_others() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open(dir.path());
+    let onboard = |input: lore_core::store::OnboardInput, now: i64| {
+        store.onboard_apply(&input, now).expect("onboard");
+        store
+            .reflect(None, None, 10, false, now)
+            .expect("reflect")
+            .text
+    };
+    onboard(
+        lore_core::store::OnboardInput {
+            assistant_name: Some("Dr. Iris".to_string()),
+            voice: Some("friendly".to_string()),
+            humor: Some("light".to_string()),
+            humor_frequency: Some("occasional".to_string()),
+            collaborative: Some(true),
+            ..Default::default()
+        },
+        1_000,
+    );
+    let text = onboard(
+        lore_core::store::OnboardInput {
+            humor_frequency: Some("frequent".to_string()),
+            collaborative: Some(false),
+            ..Default::default()
+        },
+        2_000,
+    );
+    assert!(
+        text.contains(
+            "The assistant's name is Dr. Iris. Speak with a friendly voice. \
+             Humor: light, frequent. Do not default to a collaborative teammate posture."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_reflection_leaves_out_expired_memories() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open(dir.path());
+    let mut expiring = retain("expiring", "Expired fact.", Scope::Global, None);
+    expiring.expires_at_ms = Some(5_000);
+    store.retain("client", &expiring, 1_000).expect("retain");
+    remember(&store, "lasting", "Lasting fact.");
+    let text = store
+        .reflect(None, None, 10, false, 6_000)
+        .expect("reflect")
+        .text;
+    assert!(text.contains("Lasting fact."), "{text}");
+    assert!(!text.contains("Expired fact."), "{text}");
+}
+
+#[test]
+fn a_repair_restores_tags_and_records_every_item() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = config_with(dir.path(), Limits::default());
+    config.embedding_identity = Some("test:model:g0:d4:utf8-v1".to_string());
+    let store = Store::open(&config).expect("open");
+    let mut tagged = retain("tagged", "Some wording.", Scope::Global, None);
+    tagged.tags = vec!["zanzibar".to_string()];
+    store.retain("client", &tagged, 1_000).expect("retain");
+    let connection = rusqlite::Connection::open(&config.store_path).expect("open store");
+    connection
+        .execute_batch("DELETE FROM memory_fts; DELETE FROM embedding_intents;")
+        .expect("damage");
+    let preview = store.repair_preview(u64::MAX).expect("preview");
+    let ids: Vec<String> = preview["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .map(|candidate| candidate["id"].as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(ids.len(), 2, "{preview}");
+    let applied = store
+        .repair_apply(&plan(&preview), &ids, u64::MAX, None, 2_000)
+        .expect("repair");
+    let run = store
+        .run_status(applied["runId"].as_str().expect("run"), None, 10)
+        .expect("status");
+    assert_eq!(run["items"].as_array().map(Vec::len), Some(2), "{run}");
+    let context = store
+        .recall(&recall("zanzibar"), 5, 4_096, 3_000, None)
+        .expect("recall")
+        .context;
+    assert!(context.contains("Some wording."), "{context}");
+}

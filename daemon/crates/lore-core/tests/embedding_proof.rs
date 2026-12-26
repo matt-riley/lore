@@ -555,3 +555,76 @@ fn explicit_retry_settles_its_receipt_in_the_same_transaction() {
         0
     );
 }
+
+#[test]
+fn a_claim_steps_over_jobs_whose_memory_is_gone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path());
+    let store = Store::open(&config).expect("open");
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let params = retain(&format!("k{index}"), &format!("fact number {index}"));
+        ids.push(
+            store
+                .retain("client", &params, 1_000 + index)
+                .expect("retain")
+                .memory_id,
+        );
+    }
+    store
+        .reconcile_page(IDENTITY, None, 256, 2_000)
+        .expect("reconcile");
+    let connection = rusqlite::Connection::open(&config.store_path).expect("open store");
+    let first: String = connection
+        .query_row(
+            "SELECT memory_id FROM embedding_jobs ORDER BY updated_ms, job_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("first job");
+    connection
+        .execute(
+            "UPDATE memories SET superseded_by = 'other' WHERE id = ?1",
+            [&first],
+        )
+        .expect("supersede");
+    let job = store
+        .claim_job("worker", 3_000, 60_000)
+        .expect("claim")
+        .expect("the next live job, not an empty queue");
+    assert_ne!(job.memory_id, first);
+
+    let counts = store.embedding_counts(IDENTITY, 3_000).expect("counts");
+    assert_eq!(counts.pending, 2, "a superseded memory is not pending work");
+}
+
+#[test]
+fn reconciling_an_unchanged_store_writes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = config(dir.path());
+    let store = Store::open(&config).expect("open");
+    store
+        .retain("client", &retain("k1", "a settled fact"), 1_000)
+        .expect("retain");
+    store
+        .reconcile_page(IDENTITY, None, 256, 2_000)
+        .expect("reconcile");
+    let watcher = rusqlite::Connection::open(&config.store_path).expect("open store");
+    let version = || -> i64 {
+        watcher
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("data version")
+    };
+    let stamp = || -> i64 {
+        watcher
+            .query_row("SELECT MAX(updated_ms) FROM embedding_intents", [], |row| {
+                row.get(0)
+            })
+            .expect("stamp")
+    };
+    let before = (version(), stamp());
+    store
+        .reconcile_page(IDENTITY, None, 256, 9_000)
+        .expect("reconcile again");
+    assert_eq!((version(), stamp()), before);
+}

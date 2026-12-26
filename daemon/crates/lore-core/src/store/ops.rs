@@ -65,6 +65,13 @@ pub struct ScopeOutcome {
     pub committed_revision: i64,
 }
 
+fn preview_stale() -> CoreError {
+    CoreError::precondition(
+        "PREVIEW_STALE",
+        "the preview no longer matches store state; preview again",
+    )
+}
+
 pub(crate) fn fingerprint(operation: &str, store_id: &str, parts: &[String]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(operation.as_bytes());
@@ -280,6 +287,7 @@ impl Store {
         repository: Option<&str>,
         expires_at_ms: Option<i64>,
     ) -> CoreResult<Value> {
+        self.validate_correction(content, kind, scope, repository)?;
         let connection = self.reader();
         let connection = connection.lock().expect("reader lock");
         correct_preview_on(
@@ -291,6 +299,46 @@ impl Store {
             repository,
             expires_at_ms,
         )
+    }
+
+    /// A correction writes a manual memory, so it meets the same limits as Retain.
+    fn validate_correction(
+        &self,
+        content: Option<&str>,
+        kind: Option<&str>,
+        scope: Option<&str>,
+        repository: Option<&str>,
+    ) -> CoreResult<()> {
+        if kind.is_some_and(|kind| kind.is_empty() || kind.len() > 64) {
+            return Err(CoreError::invalid(
+                "INVALID_TYPE",
+                "type must be 1-64 bytes",
+            ));
+        }
+        if content.is_some_and(|content| content.trim().is_empty()) {
+            return Err(CoreError::invalid(
+                "INVALID_CONTENT",
+                "content must not be empty",
+            ));
+        }
+        if content.is_some_and(|content| content.len() > self.limits.max_content_bytes) {
+            return Err(CoreError::invalid(
+                "CONTENT_TOO_LARGE",
+                format!("content exceeds {} bytes", self.limits.max_content_bytes),
+            ));
+        }
+        match scope {
+            None | Some("repo" | "transferable") => Ok(()),
+            Some("global") if repository.is_none() => Ok(()),
+            Some("global") => Err(CoreError::invalid(
+                "INVALID_SCOPE",
+                "global scope requires a null repository",
+            )),
+            Some(_) => Err(CoreError::invalid(
+                "INVALID_SCOPE",
+                "scope must be global, repo or transferable",
+            )),
+        }
     }
 
     /// Apply a previewed correction: a manual replacement is created, the
@@ -313,6 +361,12 @@ impl Store {
         reason: Option<&str>,
         now_ms: i64,
     ) -> CoreResult<CorrectOutcome> {
+        // Refuse a stale or invalid plan before paying for a full snapshot.
+        let early =
+            self.correct_preview(memory_id, content, kind, scope, repository, expires_at_ms)?;
+        if early["found"] == true && early["fingerprint"].as_str() != Some(plan_fingerprint) {
+            return Err(preview_stale());
+        }
         let snapshot = self.snapshot_now(now_ms)?;
         let mut connection = self.writer.lock().expect("writer lock");
         let transaction =
@@ -382,7 +436,12 @@ impl Store {
         )?;
         transaction.execute(
             "INSERT INTO memory_fts (content, kind, tags, memory_id) VALUES (?1, ?2, ?3, ?4)",
-            params![proposed_content, proposed_kind, "", replacement_id],
+            params![
+                proposed_content,
+                proposed_kind,
+                crate::store::parse_tags(&current.tags_json).join(" "),
+                replacement_id
+            ],
         )?;
         transaction.execute(
             "UPDATE memories SET superseded_by = ?2, revision = revision + 1, updated_ms = ?3 \
@@ -397,14 +456,16 @@ impl Store {
             "DELETE FROM memory_vectors WHERE memory_id = ?1",
             params![memory_id],
         )?;
+        // Only evidence that still supported the original carries over.
+        transaction.execute(
+            "INSERT INTO memory_evidence (memory_id, source_id, generation, evidence_key, role, created_ms, retired_ms) \
+             SELECT ?2, source_id, generation, evidence_key, role, ?3, NULL FROM memory_evidence \
+             WHERE memory_id = ?1 AND retired_ms IS NULL",
+            params![memory_id, replacement_id, now_ms],
+        )?;
         transaction.execute(
             "UPDATE memory_evidence SET retired_ms = ?2 WHERE memory_id = ?1 AND retired_ms IS NULL",
             params![memory_id, now_ms],
-        )?;
-        transaction.execute(
-            "INSERT INTO memory_evidence (memory_id, source_id, generation, evidence_key, role, created_ms, retired_ms) \
-             SELECT ?2, source_id, generation, evidence_key, role, ?3, NULL FROM memory_evidence WHERE memory_id = ?1",
-            params![memory_id, replacement_id, now_ms],
         )?;
         let intent_state = if self.embedding_enabled {
             "pending"
@@ -543,19 +604,48 @@ impl Store {
     ) -> CoreResult<Value> {
         let connection = self.reader();
         let connection = connection.lock().expect("reader lock");
+        Self::purge_preview_on(
+            &connection,
+            memory_ids,
+            repository,
+            global,
+            limit,
+            include_dependent_aggregates,
+        )
+    }
+
+    fn purge_preview_on(
+        connection: &rusqlite::Connection,
+        memory_ids: &[String],
+        repository: Option<&str>,
+        global: bool,
+        limit: Option<u32>,
+        include_dependent_aggregates: bool,
+    ) -> CoreResult<Value> {
         let store_id: String = connection.query_row(
             "SELECT store_id FROM store_metadata WHERE id = 1",
             [],
             |row| row.get(0),
         )?;
         let (ids, truncated, total_matched) =
-            Self::resolve_selection(&connection, memory_ids, repository, global, limit)?;
+            Self::resolve_selection(connection, memory_ids, repository, global, limit)?;
         let mut revisions = Vec::new();
         let (mut evidence_links, mut vectors) = (0i64, 0i64);
-        // Aggregate collection is the expensive half of the preview; callers
-        // that only need the selection can omit it.
-        if include_dependent_aggregates {
-            for id in &ids {
+        for id in &ids {
+            // Revisions always bind the plan to the exact rows that were shown.
+            let revision: Option<i64> = connection
+                .query_row(
+                    "SELECT revision FROM memories WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(revision) = revision {
+                revisions.push(format!("{id}:{revision}"));
+            }
+            // Aggregate collection is the expensive half of the preview; callers
+            // that only need the selection can omit it.
+            if include_dependent_aggregates {
                 let link_count: i64 = connection.query_row(
                     "SELECT COUNT(*) FROM memory_evidence WHERE memory_id = ?1",
                     params![id],
@@ -568,19 +658,9 @@ impl Store {
                     |row| row.get(0),
                 )?;
                 vectors += vector_count;
-                let revision: Option<i64> = connection
-                    .query_row(
-                        "SELECT revision FROM memories WHERE id = ?1",
-                        params![id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if let Some(revision) = revision {
-                    revisions.push(format!("{id}:{revision}"));
-                }
             }
-            revisions.sort();
         }
+        revisions.sort();
         let fingerprint = fingerprint(
             "memory.purge",
             &store_id,
@@ -632,10 +712,24 @@ impl Store {
             include_dependent_aggregates,
         )?;
         if preview["fingerprint"].as_str() != Some(plan_fingerprint) {
-            return Err(CoreError::precondition(
-                "PREVIEW_STALE",
-                "the preview no longer matches store state; preview again",
-            ));
+            return Err(preview_stale());
+        }
+        let snapshot = self.snapshot_now(now_ms)?;
+        let mut connection = self.writer.lock().expect("writer lock");
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Checked again under the writer lock: a write that committed while the
+        // snapshot was taken must not be purged unseen.
+        let preview = Self::purge_preview_on(
+            &transaction,
+            memory_ids,
+            repository,
+            global,
+            limit,
+            include_dependent_aggregates,
+        )?;
+        if preview["fingerprint"].as_str() != Some(plan_fingerprint) {
+            return Err(preview_stale());
         }
         let ids: Vec<String> = preview["memoryIds"]
             .as_array()
@@ -646,10 +740,6 @@ impl Store {
                     .collect()
             })
             .unwrap_or_default();
-        let snapshot = self.snapshot_now(now_ms)?;
-        let mut connection = self.writer.lock().expect("writer lock");
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut revision: i64 = transaction.query_row(
             "SELECT memory_revision FROM store_metadata WHERE id = 1",
             [],
@@ -678,7 +768,9 @@ impl Store {
                 )?;
                 continue;
             };
-            if row.forgotten {
+            // Hygiene holds a forgotten row with its content. An explicit purge
+            // clears it for good, as an explicit forget does.
+            if row.forgotten && row.content.is_empty() {
                 Self::add_run_item(
                     &transaction,
                     &run_id,
@@ -708,7 +800,9 @@ impl Store {
             transaction.execute(
                 "INSERT INTO suppressions (memory_id, scope, repository, fingerprint, reason, revision, created_ms, state) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active') \
-                 ON CONFLICT (memory_id, scope, COALESCE(repository, ''), fingerprint) DO NOTHING",
+                 ON CONFLICT (memory_id, scope, COALESCE(repository, ''), fingerprint) DO UPDATE SET \
+                 reason = excluded.reason, revision = excluded.revision, \
+                 created_ms = excluded.created_ms, state = 'active'",
                 params![
                     id,
                     row.scope,
@@ -799,6 +893,16 @@ impl Store {
         }
         let connection = self.reader();
         let connection = connection.lock().expect("reader lock");
+        Self::scope_override_preview_on(&connection, memory_ids, scope, repository, clear)
+    }
+
+    fn scope_override_preview_on(
+        connection: &rusqlite::Connection,
+        memory_ids: &[String],
+        scope: Option<&str>,
+        repository: Option<&str>,
+        clear: bool,
+    ) -> CoreResult<Value> {
         let store_id: String = connection.query_row(
             "SELECT store_id FROM store_metadata WHERE id = 1",
             [],
@@ -807,7 +911,7 @@ impl Store {
         let mut entries = Vec::new();
         let mut revisions = Vec::new();
         for id in memory_ids {
-            let Some(row) = load_memory(&connection, id)? else {
+            let Some(row) = load_memory(connection, id)? else {
                 entries.push(json!({ "id": id, "found": false }));
                 continue;
             };
@@ -862,16 +966,16 @@ impl Store {
         reason: &str,
         now_ms: i64,
     ) -> CoreResult<ScopeOutcome> {
-        let preview = self.scope_override_preview(memory_ids, scope, repository, clear)?;
-        if preview["fingerprint"].as_str() != Some(plan_fingerprint) {
-            return Err(CoreError::precondition(
-                "PREVIEW_STALE",
-                "the preview no longer matches store state; preview again",
-            ));
-        }
+        // Validates the arguments; the plan itself is checked under the writer lock.
+        self.scope_override_preview(memory_ids, scope, repository, clear)?;
         let mut connection = self.writer.lock().expect("writer lock");
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let preview =
+            Self::scope_override_preview_on(&transaction, memory_ids, scope, repository, clear)?;
+        if preview["fingerprint"].as_str() != Some(plan_fingerprint) {
+            return Err(preview_stale());
+        }
         let mut revision: i64 = transaction.query_row(
             "SELECT memory_revision FROM store_metadata WHERE id = 1",
             [],
@@ -1219,6 +1323,97 @@ pub(super) fn queue_embedding(
     Ok(())
 }
 
+/// How each part of the stored assistant identity begins, in written order.
+const IDENTITY_PARTS: [&str; 9] = [
+    "The assistant's name is ",
+    "Speak with a ",
+    "Warmth: ",
+    "Humor: ",
+    "Humor frequency: ",
+    "Default to a collaborative teammate posture.",
+    "Do not default to a collaborative teammate posture.",
+    "Use the user's preferred name naturally when helpful.",
+    "Do not use the user's preferred name in every reply.",
+];
+
+/// The assistant identity after applying `input` over the `stored` text. A field
+/// the input leaves out keeps its stored value, so onboarding one preference
+/// never erases the others.
+fn assistant_identity_text(input: &OnboardInput, stored: &str) -> String {
+    let mut starts: Vec<usize> = IDENTITY_PARTS
+        .iter()
+        .filter_map(|part| stored.find(part))
+        .collect();
+    starts.sort_unstable();
+    let kept = |part: &str| -> Option<String> {
+        let start = stored.find(part)?;
+        let end = starts
+            .iter()
+            .find(|next| **next > start)
+            .copied()
+            .unwrap_or(stored.len());
+        Some(stored[start..end].trim().to_string())
+    };
+    let flag = |value: Option<bool>, on: usize, off: usize| match value {
+        Some(true) => Some(IDENTITY_PARTS[on].to_string()),
+        Some(false) => Some(IDENTITY_PARTS[off].to_string()),
+        None => kept(IDENTITY_PARTS[on]).or_else(|| kept(IDENTITY_PARTS[off])),
+    };
+    // Humor and its frequency share one sentence when both are known.
+    let stored_humor = kept(IDENTITY_PARTS[3]).map(|sentence| {
+        let value = sentence[IDENTITY_PARTS[3].len()..].trim_end_matches('.');
+        match value.split_once(", ") {
+            Some((humor, frequency)) => (humor.to_string(), Some(frequency.to_string())),
+            None => (value.to_string(), None),
+        }
+    });
+    let humor = input
+        .humor
+        .clone()
+        .or_else(|| stored_humor.as_ref().map(|(humor, _)| humor.clone()));
+    let frequency = input
+        .humor_frequency
+        .clone()
+        .or_else(|| stored_humor.and_then(|(_, frequency)| frequency))
+        .or_else(|| {
+            kept(IDENTITY_PARTS[4]).map(|sentence| {
+                sentence[IDENTITY_PARTS[4].len()..]
+                    .trim_end_matches('.')
+                    .to_string()
+            })
+        });
+    let humor = match (humor, frequency) {
+        (Some(humor), Some(frequency)) => Some(format!("Humor: {humor}, {frequency}.")),
+        (Some(humor), None) => Some(format!("Humor: {humor}.")),
+        (None, Some(frequency)) => Some(format!("Humor frequency: {frequency}.")),
+        (None, None) => None,
+    };
+    [
+        input
+            .assistant_name
+            .as_ref()
+            .map(|name| format!("The assistant's name is {name}."))
+            .or_else(|| kept(IDENTITY_PARTS[0])),
+        input
+            .voice
+            .as_ref()
+            .map(|voice| format!("Speak with a {voice} voice."))
+            .or_else(|| kept(IDENTITY_PARTS[1])),
+        input
+            .warmth
+            .as_ref()
+            .map(|warmth| format!("Warmth: {warmth}."))
+            .or_else(|| kept(IDENTITY_PARTS[2])),
+        humor,
+        flag(input.collaborative, 5, 6),
+        flag(input.use_name_naturally, 7, 8),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 /// Insert or update a global identity memory keyed by `topic_key`.
 ///
 /// Returns `(memory_id, created, changed)`; a repeat onboard with identical
@@ -1331,31 +1526,17 @@ impl Store {
             || input.collaborative.is_some()
             || input.use_name_naturally.is_some()
         {
-            let mut lines: Vec<String> = Vec::new();
-            if let Some(name) = &input.assistant_name {
-                lines.push(format!("The assistant's name is {name}."));
-            }
-            if let Some(voice) = &input.voice {
-                lines.push(format!("Speak with a {voice} voice."));
-            }
-            if let Some(warmth) = &input.warmth {
-                lines.push(format!("Warmth: {warmth}."));
-            }
-            match (&input.humor, &input.humor_frequency) {
-                (Some(humor), Some(frequency)) => {
-                    lines.push(format!("Humor: {humor}, {frequency}."));
-                }
-                (Some(humor), None) => lines.push(format!("Humor: {humor}.")),
-                (None, Some(frequency)) => lines.push(format!("Humor frequency: {frequency}.")),
-                (None, None) => {}
-            }
-            if input.collaborative == Some(true) {
-                lines.push("Default to a collaborative teammate posture.".to_string());
-            }
-            if let Some(true) = input.use_name_naturally {
-                lines.push("Use the user's preferred name naturally when helpful.".to_string());
-            }
-            let content = lines.join(" ");
+            let stored: Option<String> = transaction
+                .query_row(
+                    "SELECT content FROM memories WHERE kind = 'assistant_identity' \
+                     AND scope = 'global' AND topic_key = 'identity.assistant' \
+                     AND forgotten = 0 AND superseded_by IS NULL \
+                     ORDER BY revision DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let content = assistant_identity_text(input, stored.as_deref().unwrap_or(""));
             let (memory_id, created, changed) = upsert_identity(
                 &transaction,
                 "assistant_identity",
@@ -1471,6 +1652,8 @@ impl Store {
         } else {
             clauses.push("m.scope IN ('global', 'transferable')");
         }
+        clauses.push("(m.expires_at_ms IS NULL OR m.expires_at_ms > ?)");
+        binds.push(rusqlite::types::Value::Integer(now_ms));
         binds.push(rusqlite::types::Value::Integer(limit));
         let sql = format!(
             "SELECT m.id, m.kind, m.content FROM {from} WHERE {} \

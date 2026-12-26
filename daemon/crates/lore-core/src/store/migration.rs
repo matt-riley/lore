@@ -696,6 +696,7 @@ impl Store {
                  FROM semantic_memory \
                  WHERE (repository IS NULL OR repository = '') \
                  AND scope IN ('repo', 'transferable') \
+                 AND (superseded_by IS NULL OR superseded_by = '') \
                  ORDER BY created_at ASC",
             )?;
             let mapped = statement.query_map([], |row| {
@@ -716,12 +717,19 @@ impl Store {
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
-        let suppressed: std::collections::HashSet<String> = {
-            let mut statement =
-                source_connection.prepare("SELECT memory_id FROM memory_suppression")?;
-            let mapped = statement.query_map([], |row| row.get::<_, String>(0))?;
-            mapped.collect::<Result<_, _>>()?
-        };
+        // Older v1 stores have no suppression table, a suppression can name no
+        // memory, and a superseded one no longer hides anything.
+        let suppressed: std::collections::HashSet<String> =
+            if !table_exists(&source_connection, "memory_suppression")? {
+                std::collections::HashSet::new()
+            } else {
+                let mut statement = source_connection.prepare(
+                    "SELECT memory_id FROM memory_suppression WHERE memory_id IS NOT NULL \
+                 AND (superseded_at IS NULL OR superseded_at = '')",
+                )?;
+                let mapped = statement.query_map([], |row| row.get::<_, String>(0))?;
+                mapped.collect::<Result<_, _>>()?
+            };
         let found = rows.len() as i64;
         if !apply {
             return Ok(serde_json::json!({
@@ -746,6 +754,7 @@ impl Store {
             )
             .optional()?
             .unwrap_or_else(|| "v1-unscoped".to_string());
+        let has_evidence = table_exists(&source_connection, "memory_evidence")?;
         let mut imported = 0i64;
         let mut already = 0i64;
         let mut suppressed_rows = 0i64;
@@ -846,7 +855,11 @@ impl Store {
                     params![memory_id, content_hash, now_ms],
                 )?;
             }
+            imported += 1;
             // Carry the evidence links the main import could not attach.
+            if !has_evidence {
+                continue;
+            }
             let mut statement = source_connection.prepare(
                 "SELECT evidence_key, linked_at, retired_at FROM memory_evidence \
                  WHERE memory_id = ?1 LIMIT 50",
@@ -870,7 +883,6 @@ impl Store {
                 )?;
                 linked += 1;
             }
-            imported += 1;
         }
         transaction.execute(
             "UPDATE store_metadata SET \

@@ -179,10 +179,15 @@ jobs:
       - name: Publish the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # This job has no checkout, so gh cannot read the repository from git.
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+          # Fail loudly if the release cannot be read, rather than treating an
+          # error as "already published" and leaving the draft unpublished.
+          is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"
+          if [ "$is_draft" != "true" ]; then
             echo "$RELEASE_TAG is already published; leaving it unchanged"
             exit 0
           fi

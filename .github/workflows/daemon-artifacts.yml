@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-14]
+        # macos-14 no longer starts here ('macos-14-arm64-us-default' is not
+        # supported); macos-latest is the label lore's CI already builds on.
+        os: [ubuntu-22.04, macos-latest]
 
     defaults:
       run:
@@ -139,6 +141,9 @@ jobs:
         # release-please publishes with GITHUB_TOKEN, which does not start this
         # workflow. The release workflow dispatches it at the new tag instead.
         # A manual dispatch from a branch still builds without uploading.
+        # The release is still a draft at this point (release-please-config.json
+        # sets draft), so it accepts assets. A published release is immutable
+        # and rejects uploads with HTTP 422.
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')
         working-directory: .
         env:
@@ -159,3 +164,28 @@ jobs:
             exit 1
           fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+
+  publish:
+    # Publish only once every platform leg has attached its assets, so the
+    # release becomes immutable with both Linux and macOS binaries on it.
+    # If a leg fails, the release stays a draft and can be re-run.
+    needs: package
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "$RELEASE_TAG is already published; leaving it unchanged"
+            exit 0
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false
+          echo "published $RELEASE_TAG"
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name'

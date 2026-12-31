@@ -1183,32 +1183,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fingerprints_are_deterministic_and_input_sensitive() {
-        let first = fingerprint("op", "store", &["a".to_string(), "b".to_string()]);
-        assert_eq!(
-            first,
-            fingerprint("op", "store", &["a".to_string(), "b".to_string()])
-        );
-        assert_ne!(
-            first,
-            fingerprint("op", "store", &["a".to_string(), "c".to_string()])
-        );
-        assert_ne!(
-            first,
-            fingerprint("op2", "store", &["a".to_string(), "b".to_string()])
-        );
-        assert_ne!(
-            first,
-            fingerprint("op", "store2", &["a".to_string(), "b".to_string()])
-        );
-    }
-}
-
 // ---------------------------------------------------------------------
 // Onboarding, maintenance and reflection
 // ---------------------------------------------------------------------
@@ -1860,4 +1834,30 @@ fn correct_preview_on(
         },
         "suppressed": suppressed > 0,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprints_are_deterministic_and_input_sensitive() {
+        let first = fingerprint("op", "store", &["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            first,
+            fingerprint("op", "store", &["a".to_string(), "b".to_string()])
+        );
+        assert_ne!(
+            first,
+            fingerprint("op", "store", &["a".to_string(), "c".to_string()])
+        );
+        assert_ne!(
+            first,
+            fingerprint("op2", "store", &["a".to_string(), "b".to_string()])
+        );
+        assert_ne!(
+            first,
+            fingerprint("op", "store2", &["a".to_string(), "b".to_string()])
+        );
+    }
 }
